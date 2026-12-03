@@ -313,7 +313,7 @@ async def send_dashboard(message: Message):
         f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
         f"💰 Pending Earning: <b>{fmt(payable)}</b>\n"
         "━━━━━━━━━━━━━━\n"
-        f"💵 Rate Per Count: <b>{fmt(rate)}</b> ({unit} ref = 1 count)\n"
+        f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
         f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
     )
     await message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
@@ -577,7 +577,7 @@ async def handle_text_input(message: Message) -> bool:
             await message.answer("Rate শূন্য বা তার বেশি হতে হবে।")
         else:
             set_setting("member_rate", str(val))
-            await message.answer(f"✅ Rate Per Count এখন {fmt(val)}")
+            await message.answer(f"✅ Member Rate এখন {fmt(val)}")
         pending_inputs.pop(uid, None)
         return True
 
@@ -688,16 +688,15 @@ async def verification_worker():
                             try:
                                 await bot.send_message(
                                     owner_id,
-                                    f"✅ {unit} referrals verified = 1 Count completed! +{fmt(rate)}"
+                                    f"✅ Referral verified! +{fmt(rate)}"
                                 )
                             except Exception:
                                 pass
                         else:
-                            rem = credited_total % unit
                             try:
                                 await bot.send_message(
                                     owner_id,
-                                    f"✅ Referral verified ({rem}/{unit} towards 1 count)."
+                                    "✅ Referral verified!"
                                 )
                             except Exception:
                                 pass
@@ -817,7 +816,7 @@ async def admin_callback(call: CallbackQuery):
                 )
     elif data == "adm:rate":
         pending_inputs[call.from_user.id] = {"step": "admin_rate"}
-        await call.message.answer("নতুন Rate Per Count লিখুন:")
+        await call.message.answer("নতুন Member Rate লিখুন:")
     elif data == "adm:balance":
         pending_inputs[call.from_user.id] = {"step": "admin_balance"}
         await call.message.answer("ফরম্যাট: USER_ID AMOUNT NOTE\nPositive = Add, Negative = Deduct")
