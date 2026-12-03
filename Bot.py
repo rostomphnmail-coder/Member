@@ -25,8 +25,9 @@ ADMIN_IDS = {1594704074, 5635425261}
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 DEFAULT_OFFICIAL_CHANNEL = os.getenv("OFFICIAL_CHANNEL", "").strip()
-DEFAULT_OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "").strip()
+DEFAULT_OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "https://t.me/+GNeORhrppWAxNzNl").strip()
 DEFAULT_RATE = Decimal(os.getenv("MEMBER_RATE", "1.00"))
+DEFAULT_REFS_PER_COUNT = int(os.getenv("REFS_PER_COUNT", "3"))
 MIN_WITHDRAW = Decimal(os.getenv("MIN_WITHDRAW", "100"))
 PENDING_HOURS = int(os.getenv("PENDING_HOURS", "24"))
 CURRENCY = os.getenv("CURRENCY", "BDT").upper()
@@ -107,10 +108,13 @@ def init_db():
     if "max_members" not in cols:
         db.execute("ALTER TABLE groups ADD COLUMN max_members INTEGER NOT NULL DEFAULT 0")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('member_rate',?)", (str(DEFAULT_RATE),))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('refs_per_count',?)", (str(max(1, DEFAULT_REFS_PER_COUNT)),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('channel_bonus','0.00')")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('min_withdraw',?)", (str(MIN_WITHDRAW),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel',?)", (DEFAULT_OFFICIAL_CHANNEL,))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel_url',?)", (DEFAULT_OFFICIAL_CHANNEL_URL,))
+    if DEFAULT_OFFICIAL_CHANNEL_URL and not setting("official_channel_url", "").strip():
+        set_setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL)
     db.commit()
 
 
@@ -127,12 +131,21 @@ def set_setting(key: str, value: str):
     db.commit()
 
 
+def get_refs_per_count() -> int:
+    try:
+        v = int(setting("refs_per_count", str(DEFAULT_REFS_PER_COUNT)))
+        return max(1, v)
+    except ValueError:
+        return 1
+
+
 def get_official_channel() -> str:
     return setting("official_channel", DEFAULT_OFFICIAL_CHANNEL).strip()
 
 
 def get_official_channel_url() -> str:
-    return setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL).strip()
+    val = setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL).strip()
+    return val or DEFAULT_OFFICIAL_CHANNEL_URL
 
 
 def ensure_user(user):
@@ -189,6 +202,18 @@ def available_chats():
             continue
         eligible.append(r)
     return eligible
+
+
+def owner_credited_refs(owner_id: int) -> int:
+    row = db.execute(
+        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='credited'", (owner_id,)
+    ).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def owner_counted_units(owner_id: int) -> int:
+    unit = get_refs_per_count()
+    return owner_credited_refs(owner_id) // unit
 
 
 async def is_official_member(user_id: int) -> bool:
@@ -255,15 +280,18 @@ def admin_keyboard():
             InlineKeyboardButton(text="📢 Set Official Channel", callback_data="adm:setofficial")
         ],
         [
+            InlineKeyboardButton(text="🔢 Refs Per Count", callback_data="adm:refcount"),
+            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate")
+        ],
+        [
             InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
             InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance")
         ],
         [
-            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate"),
-            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals")
+            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals"),
+            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats")
         ],
         [
-            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats"),
             InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast")
         ]
     ])
@@ -272,13 +300,12 @@ def admin_keyboard():
 async def send_dashboard(message: Message):
     uid = message.from_user.id
     rate = money(setting("member_rate", str(DEFAULT_RATE)))
-    counted = db.execute(
-        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='credited'", (uid,)
-    ).fetchone()["n"]
+    unit = get_refs_per_count()
+    counted = owner_counted_units(uid)
     pending = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
     ).fetchone()["n"]
-    payable = money(pending) * rate
+    payable = money(pending // unit) * rate
     text = (
         "👤 <b>My Dashboard</b>\n\n"
         f"✅ Counted Members: <b>{counted}</b>\n"
@@ -286,7 +313,7 @@ async def send_dashboard(message: Message):
         f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
         f"💰 Pending Earning: <b>{fmt(payable)}</b>\n"
         "━━━━━━━━━━━━━━\n"
-        f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
+        f"💵 Rate Per Count: <b>{fmt(rate)}</b> ({unit} ref = 1 count)\n"
         f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
     )
     await message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
@@ -368,9 +395,7 @@ async def delete_link_prompt(message: Message):
 async def account(message: Message):
     uid = message.from_user.id
     u = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
-    counted = db.execute(
-        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='credited'", (uid,)
-    ).fetchone()["n"]
+    counted = owner_counted_units(uid)
     pending = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
     ).fetchone()["n"]
@@ -502,7 +527,7 @@ async def handle_text_input(message: Message) -> bool:
     if step == "admin_setofficial" and is_admin(uid):
         parts = text.split()
         ch_val = parts[0].strip()
-        ch_url = parts[1].strip() if len(parts) > 1 else ""
+        ch_url = parts[1].strip() if len(parts) > 1 else get_official_channel_url()
         if not ch_val:
             await message.answer("Channel ID বা @username দিন।")
             return True
@@ -519,9 +544,11 @@ async def handle_text_input(message: Message) -> bool:
                 pending_inputs.pop(uid, None)
                 return True
             set_setting("official_channel", str(chat_lookup))
-            set_setting("official_channel_url", ch_url)
+            if ch_url:
+                set_setting("official_channel_url", ch_url)
             await message.answer(
-                f"✅ Official Channel সেট হয়েছে: <code>{chat_lookup}</code>",
+                f"✅ Official Channel সেট হয়েছে: <code>{chat_lookup}</code>\n"
+                f"Join Link: {get_official_channel_url() or 'N/A'}",
                 parse_mode=ParseMode.HTML
             )
         except Exception as e:
@@ -531,13 +558,26 @@ async def handle_text_input(message: Message) -> bool:
         pending_inputs.pop(uid, None)
         return True
 
+    if step == "admin_refcount" and is_admin(uid):
+        try:
+            val = int(text)
+            if val < 1:
+                await message.answer("সংখ্যাটি অন্তত 1 হতে হবে।")
+            else:
+                set_setting("refs_per_count", str(val))
+                await message.answer(f"✅ এখন প্রতি <b>{val}</b> জন ভেরিফায়েড রেফারেলে <b>1</b> Count হবে।", parse_mode=ParseMode.HTML)
+        except ValueError:
+            await message.answer("সঠিক পূর্ণসংখ্যা লিখুন (যেমন: 3)।")
+        pending_inputs.pop(uid, None)
+        return True
+
     if step == "admin_rate" and is_admin(uid):
         val = money(text)
         if val < 0:
             await message.answer("Rate শূন্য বা তার বেশি হতে হবে।")
         else:
             set_setting("member_rate", str(val))
-            await message.answer(f"✅ Member Rate এখন {fmt(val)}")
+            await message.answer(f"✅ Rate Per Count এখন {fmt(val)}")
         pending_inputs.pop(uid, None)
         return True
 
@@ -623,17 +663,44 @@ async def verification_worker():
                 except Exception:
                     valid = False
                 if valid:
-                    rate = money(setting("member_rate", str(DEFAULT_RATE)))
                     cur = db.execute(
-                        "UPDATE referrals SET status='credited',credit=?,credited_at=? WHERE id=? AND status='pending'",
-                        (str(rate), now_iso(), r["id"])
+                        "UPDATE referrals SET status='credited',credited_at=? WHERE id=? AND status='pending'",
+                        (now_iso(), r["id"])
                     )
                     if cur.rowcount:
-                        adjust_balance(r["owner_id"], rate, "referral", f"Referral member {r['member_id']}")
-                        try:
-                            await bot.send_message(r["owner_id"], f"✅ Referral verified! +{fmt(rate)}")
-                        except Exception:
-                            pass
+                        db.commit()
+                        owner_id = r["owner_id"]
+                        unit = get_refs_per_count()
+                        rate = money(setting("member_rate", str(DEFAULT_RATE)))
+                        credited_total = owner_credited_refs(owner_id)
+                        if credited_total % unit == 0 and rate > 0:
+                            adjust_balance(
+                                owner_id,
+                                rate,
+                                "referral",
+                                f"{unit} verified referrals count completed (member {r['member_id']})"
+                            )
+                            db.execute(
+                                "UPDATE referrals SET credit=? WHERE id=?",
+                                (str(rate), r["id"])
+                            )
+                            db.commit()
+                            try:
+                                await bot.send_message(
+                                    owner_id,
+                                    f"✅ {unit} referrals verified = 1 Count completed! +{fmt(rate)}"
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            rem = credited_total % unit
+                            try:
+                                await bot.send_message(
+                                    owner_id,
+                                    f"✅ Referral verified ({rem}/{unit} towards 1 count)."
+                                )
+                            except Exception:
+                                pass
                 else:
                     db.execute("UPDATE referrals SET status='invalid' WHERE id=? AND status='pending'", (r["id"],))
                     db.commit()
@@ -643,7 +710,7 @@ async def verification_worker():
 
 
 async def official_channel(message: Message):
-    if not get_official_channel():
+    if not get_official_channel() and not get_official_channel_url():
         await message.answer("Official Channel এখনো Admin সেট করেনি।")
         return
     kb = build_official_channel_keyboard()
@@ -652,7 +719,7 @@ async def official_channel(message: Message):
 
 async def verify_channel(call: CallbackQuery):
     if not get_official_channel():
-        await call.answer("Channel সেট করা হয়নি।", show_alert=True)
+        await call.answer("Official Channel ID সেট করা হয়নি। Admin-কে Set Official Channel থেকে ID সেট করতে বলুন।", show_alert=True)
         return
     joined = await is_official_member(call.from_user.id)
     if not joined:
@@ -708,12 +775,23 @@ async def admin_callback(call: CallbackQuery):
     elif data == "adm:setofficial":
         pending_inputs[call.from_user.id] = {"step": "admin_setofficial"}
         current = get_official_channel() or "Not Set"
+        cur_url = get_official_channel_url() or "Not Set"
         await call.message.answer(
             "📢 <b>Set Official Channel</b>\n\n"
-            f"বর্তমান Official Channel: <code>{current}</code>\n"
+            f"বর্তমান Channel ID/Username: <code>{current}</code>\n"
+            f"বর্তমান Join Link: {cur_url}\n\n"
             "আগে বটকে চ্যানেলে <b>Admin</b> দিন।\n"
             "তারপর Channel ID বা @username দিন (চাইলে শেষে Join Link URL):\n"
-            "উদাহরণ: <code>@mychannel</code> অথবা <code>-1001234567890 https://t.me/+xxxx</code>",
+            "উদাহরণ: <code>-1001234567890 https://t.me/+GNeORhrppWAxNzNl</code>",
+            parse_mode=ParseMode.HTML
+        )
+    elif data == "adm:refcount":
+        pending_inputs[call.from_user.id] = {"step": "admin_refcount"}
+        cur_unit = get_refs_per_count()
+        await call.message.answer(
+            f"🔢 <b>Set Refs Per Count</b>\n\n"
+            f"বর্তমান সেটিং: প্রতি <b>{cur_unit}</b> জন রেফারেলে <b>1</b> Count।\n"
+            "কতজন ইউজারে 1টা Count হবে সেই সংখ্যা লিখুন (যেমন: <code>3</code>):",
             parse_mode=ParseMode.HTML
         )
     elif data == "adm:groups":
@@ -724,7 +802,7 @@ async def admin_callback(call: CallbackQuery):
             for r in rows:
                 used = chat_member_count(r["chat_id"])
                 limit = int(r["max_members"] or 0)
-                limit_info = f"{used}/{limit}" if limit > 0 else f"{used}/Unlimited"
+                limit_txt = f"{used}/{limit}" if limit > 0 else "Unlimited"
                 kb = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
                         text="Deactivate" if r["active"] else "Activate",
@@ -733,13 +811,13 @@ async def admin_callback(call: CallbackQuery):
                 ]])
                 await call.message.answer(
                     f"{r['title']} (<code>{r['chat_id']}</code>)\n"
-                    f"Members: <b>{limit_info}</b> | {'Active' if r['active'] else 'Inactive'}",
+                    f"Total Joined: <b>{used}</b> | Limit: <b>{limit_txt}</b> | {'Active' if r['active'] else 'Inactive'}",
                     reply_markup=kb,
                     parse_mode=ParseMode.HTML
                 )
     elif data == "adm:rate":
         pending_inputs[call.from_user.id] = {"step": "admin_rate"}
-        await call.message.answer("নতুন Member Rate লিখুন:")
+        await call.message.answer("নতুন Rate Per Count লিখুন:")
     elif data == "adm:balance":
         pending_inputs[call.from_user.id] = {"step": "admin_balance"}
         await call.message.answer("ফরম্যাট: USER_ID AMOUNT NOTE\nPositive = Add, Negative = Deduct")
