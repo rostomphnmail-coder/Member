@@ -131,6 +131,20 @@ def set_setting(key: str, value: str):
     db.commit()
 
 
+def resolve_user_id(identifier: str) -> int | None:
+    token = identifier.strip()
+    if not token:
+        return None
+    if token.lstrip("-").isdigit():
+        row = db.execute("SELECT user_id FROM users WHERE user_id=?", (int(token),)).fetchone()
+        return int(row["user_id"]) if row else None
+    uname = token.lstrip("@").strip().lower()
+    if not uname:
+        return None
+    row = db.execute("SELECT user_id FROM users WHERE LOWER(username)=?", (uname,)).fetchone()
+    return int(row["user_id"]) if row else None
+
+
 def get_refs_per_count() -> int:
     try:
         v = int(setting("refs_per_count", str(DEFAULT_REFS_PER_COUNT)))
@@ -284,15 +298,25 @@ def admin_keyboard():
             InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate")
         ],
         [
-            InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
+            InlineKeyboardButton(text="📉 Min Withdraw", callback_data="adm:minwithdraw"),
             InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance")
         ],
         [
-            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals"),
-            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats")
+            InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
+            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals")
         ],
         [
+            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats"),
             InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast")
+        ]
+    ])
+
+
+def broadcast_mode_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🌐 Broadcast All", callback_data="adm:bcast_all"),
+            InlineKeyboardButton(text="🎯 Broadcast to User", callback_data="adm:bcast_user")
         ]
     ])
 
@@ -571,6 +595,16 @@ async def handle_text_input(message: Message) -> bool:
         pending_inputs.pop(uid, None)
         return True
 
+    if step == "admin_minwithdraw" and is_admin(uid):
+        val = money(text)
+        if val <= 0:
+            await message.answer("Minimum Withdraw অ্যামাউন্ট শূন্যের বেশি হতে হবে।")
+        else:
+            set_setting("min_withdraw", str(val))
+            await message.answer(f"✅ Minimum Withdraw এখন <b>{fmt(val)}</b>", parse_mode=ParseMode.HTML)
+        pending_inputs.pop(uid, None)
+        return True
+
     if step == "admin_rate" and is_admin(uid):
         val = money(text)
         if val < 0:
@@ -584,18 +618,24 @@ async def handle_text_input(message: Message) -> bool:
     if step == "admin_balance" and is_admin(uid):
         try:
             parts = text.split(maxsplit=2)
-            target_id, amount = int(parts[0]), money(parts[1])
-            note = parts[2] if len(parts) > 2 else "Admin adjustment"
-            if not db.execute("SELECT 1 FROM users WHERE user_id=?", (target_id,)).fetchone():
+            if len(parts) < 2:
+                raise ValueError("Missing arguments")
+            target_id = resolve_user_id(parts[0])
+            if not target_id:
                 raise ValueError("User not found")
+            amount = money(parts[1])
+            note = parts[2] if len(parts) > 2 else "Admin adjustment"
             adjust_balance(target_id, amount, "admin_add" if amount >= 0 else "admin_deduct", note)
-            await message.answer(f"✅ User {target_id} balance updated.")
+            await message.answer(
+                f"✅ Balance updated!\nUser ID: <code>{target_id}</code>\nNew Balance: <b>{fmt(user_balance(target_id))}</b>",
+                parse_mode=ParseMode.HTML
+            )
         except Exception:
-            await message.answer("ফরম্যাট: USER_ID AMOUNT NOTE\nউদাহরণ: 123456 50 bonus")
+            await message.answer("ফরম্যাট: USER_ID_OR_USERNAME AMOUNT NOTE\nউদাহরণ: <code>@Rostom_1234 5000 bonus</code> বা <code>5635425261 5000 bonus</code>", parse_mode=ParseMode.HTML)
         pending_inputs.pop(uid, None)
         return True
 
-    if step == "admin_broadcast" and is_admin(uid):
+    if step == "admin_broadcast_all" and is_admin(uid):
         users = db.execute("SELECT user_id FROM users WHERE blocked=0").fetchall()
         sent = 0
         for u in users:
@@ -606,7 +646,25 @@ async def handle_text_input(message: Message) -> bool:
             except Exception:
                 pass
         pending_inputs.pop(uid, None)
-        await message.answer(f"Broadcast শেষ। পাঠানো হয়েছে: {sent}")
+        await message.answer(f"✅ All Broadcast শেষ। পাঠানো হয়েছে: {sent}")
+        return True
+
+    if step == "admin_broadcast_user" and is_admin(uid):
+        try:
+            parts = text.split(maxsplit=1)
+            if len(parts) < 2 or not parts[1].strip():
+                raise ValueError("Missing user or message")
+            target_id = resolve_user_id(parts[0])
+            if not target_id:
+                await message.answer("❌ এই @username বা USER_ID ডাটাবেজে পাওয়া যায়নি।")
+                pending_inputs.pop(uid, None)
+                return True
+            msg_body = parts[1].strip()
+            await bot.send_message(target_id, msg_body)
+            pending_inputs.pop(uid, None)
+            await message.answer(f"✅ ইউজার <code>{target_id}</code>-এর কাছে Broadcast পাঠানো হয়েছে।", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await message.answer(f"ফরম্যাট: <code>@username মেসেজ</code> অথবা <code>USER_ID মেসেজ</code>\nকারণ: {e}", parse_mode=ParseMode.HTML)
         return True
 
     return False
@@ -793,6 +851,15 @@ async def admin_callback(call: CallbackQuery):
             "কতজন ইউজারে 1টা Count হবে সেই সংখ্যা লিখুন (যেমন: <code>3</code>):",
             parse_mode=ParseMode.HTML
         )
+    elif data == "adm:minwithdraw":
+        pending_inputs[call.from_user.id] = {"step": "admin_minwithdraw"}
+        cur_min = money(setting("min_withdraw", str(MIN_WITHDRAW)))
+        await call.message.answer(
+            f"📉 <b>Set Minimum Withdraw</b>\n\n"
+            f"বর্তমান Minimum Withdraw: <b>{fmt(cur_min)}</b>\n"
+            "নতুন Minimum Withdraw অ্যামাউন্ট লিখুন (যেমন: <code>100</code>):",
+            parse_mode=ParseMode.HTML
+        )
     elif data == "adm:groups":
         rows = db.execute("SELECT * FROM groups ORDER BY created_at DESC").fetchall()
         if not rows:
@@ -819,7 +886,12 @@ async def admin_callback(call: CallbackQuery):
         await call.message.answer("নতুন Member Rate লিখুন:")
     elif data == "adm:balance":
         pending_inputs[call.from_user.id] = {"step": "admin_balance"}
-        await call.message.answer("ফরম্যাট: USER_ID AMOUNT NOTE\nPositive = Add, Negative = Deduct")
+        await call.message.answer(
+            "ফরম্যাট: <code>@username AMOUNT NOTE</code> অথবা <code>USER_ID AMOUNT NOTE</code>\n"
+            "Positive = Add, Negative = Deduct\n"
+            "উদাহরণ: <code>@Rostom_1234 5000 bonus</code>",
+            parse_mode=ParseMode.HTML
+        )
     elif data == "adm:withdrawals":
         rows = db.execute("SELECT * FROM withdrawals WHERE status='pending' ORDER BY id").fetchall()
         if not rows:
@@ -845,12 +917,27 @@ async def admin_callback(call: CallbackQuery):
         links = db.execute("SELECT COUNT(*) n FROM links WHERE active=1").fetchone()["n"]
         refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status='credited'").fetchone()["n"]
         wds = db.execute("SELECT COUNT(*) n FROM withdrawals WHERE status='pending'").fetchone()["n"]
+        min_w = money(setting("min_withdraw", str(MIN_WITHDRAW)))
         await call.message.answer(
-            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nCredited Members: {refs}\nPending Withdrawals: {wds}"
+            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nCredited Members: {refs}\nPending Withdrawals: {wds}\nMin Withdraw: {fmt(min_w)}"
         )
     elif data == "adm:broadcast":
-        pending_inputs[call.from_user.id] = {"step": "admin_broadcast"}
-        await call.message.answer("Broadcast message লিখুন:")
+        await call.message.answer(
+            "📢 <b>Broadcast Menu</b>\n\nকোন ধরনের Broadcast পাঠাতে চান তা নির্বাচন করুন:",
+            reply_markup=broadcast_mode_keyboard(),
+            parse_mode=ParseMode.HTML
+        )
+    elif data == "adm:bcast_all":
+        pending_inputs[call.from_user.id] = {"step": "admin_broadcast_all"}
+        await call.message.answer("🌐 <b>All Broadcast</b>\nসব ইউজারকে পাঠানোর জন্য মেসেজ লিখুন:", parse_mode=ParseMode.HTML)
+    elif data == "adm:bcast_user":
+        pending_inputs[call.from_user.id] = {"step": "admin_broadcast_user"}
+        await call.message.answer(
+            "🎯 <b>Broadcast to User</b>\n\n"
+            "ফরম্যাট: <code>@username মেসেজ</code> অথবা <code>USER_ID মেসেজ</code>\n"
+            "উদাহরণ: <code>@Rostom_1234 আপনার ব্যালেন্স আপডেট হয়েছে</code>",
+            parse_mode=ParseMode.HTML
+        )
     await call.answer()
 
 
