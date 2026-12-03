@@ -178,7 +178,7 @@ async def is_official_member(user_id: int) -> bool:
 
 async def send_force_join(message_or_call):
     url = OFFICIAL_CHANNEL_URL or (
-        f"https://t.me/{OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "https://t.me/"
+        f"[https://t.me/](https://t.me/){OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "[https://t.me/](https://t.me/)"
     )
     rows = []
     if OFFICIAL_CHANNEL_URL or OFFICIAL_CHANNEL.startswith("@"):
@@ -596,7 +596,7 @@ async def official_channel(message: Message):
         await message.answer("Official Channel এখনো Admin সেট করেনি।")
         return
     url = OFFICIAL_CHANNEL_URL or (
-        f"https://t.me/{OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "https://t.me/"
+        f"[https://t.me/](https://t.me/){OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "[https://t.me/](https://t.me/)"
     )
     rows = []
     if OFFICIAL_CHANNEL_URL or OFFICIAL_CHANNEL.startswith("@"):
@@ -845,4 +845,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-```[cite: 1]
