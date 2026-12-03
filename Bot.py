@@ -20,7 +20,7 @@ from aiogram.types import (
 from aiogram.client.default import DefaultBotProperties
 
 BOT_TOKEN = "9234602710:AAFxqNzk-bzu_KUgU9DMbHlCu1N2V6yeepg"
-ADMIN_IDS = {1594704074, 5635425261, 8467555566,8467555566 }
+ADMIN_IDS = {1594704074, 5635425261}
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 LOCKED_OFFICIAL_CHANNEL_URL = "https://t.me/+ZS2tJdtjyMEyMTI1"
