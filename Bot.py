@@ -141,7 +141,7 @@ def resolve_user_id(identifier: str) -> int | None:
     uname = token.lstrip("@").strip().lower()
     if not uname:
         return None
-    row = db.execute("SELECT user_id FROM users WHERE LOWER(username)=?", (uname,)).fetchone()
+    row = db.execute("SELECT user_id FROM users WHERE LOWER(TRIM(username))=?", (uname,)).fetchone()
     return int(row["user_id"]) if row else None
 
 
@@ -283,6 +283,20 @@ def user_keyboard():
     )
 
 
+def create_link_back_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="⬅️ BACK", callback_data="link:cancel")]
+    ])
+
+
+def created_link_keyboard(link_id: int, invite_url: str):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🟢 OPEN LINK", url=invite_url)],
+        [InlineKeyboardButton(text="📋 COPY LINK", callback_data=f"link:copy:{link_id}")],
+        [InlineKeyboardButton(text="⬅️ Dashboard", callback_data="link:dashboard")]
+    ])
+
+
 def admin_keyboard():
     return InlineKeyboardMarkup(inline_keyboard=[
         [
@@ -343,13 +357,28 @@ async def send_dashboard(message: Message):
     await message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
 
 
-async def create_link(message: Message):
+async def create_link_prompt(message: Message):
     uid = message.from_user.id
     all_active = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY chat_id").fetchall()
     if not all_active:
         await message.answer("এখনো কোনো Active Group/Channel যুক্ত করা হয়নি। Admin-কে Group/Channel যোগ করতে বলুন।")
         return
 
+    eligible = available_chats()
+    if not eligible:
+        await message.answer("সব Active Channel/Group-এর Member Limit পূর্ণ হয়ে গেছে। নতুন লিংক তৈরি করা যাচ্ছে না।")
+        return
+
+    pending_inputs[uid] = {"step": "create_link_name"}
+    await message.answer(
+        "🔗 <b>Send a name for your link (1–32 characters).</b>",
+        reply_markup=create_link_back_keyboard(),
+        parse_mode=ParseMode.HTML
+    )
+
+
+async def finalize_create_link(message: Message, custom_name: str):
+    uid = message.from_user.id
     eligible = available_chats()
     if not eligible:
         await message.answer("সব Active Channel/Group-এর Member Limit পূর্ণ হয়ে গেছে। নতুন লিংক তৈরি করা যাচ্ছে না।")
@@ -368,20 +397,73 @@ async def create_link(message: Message):
         await message.answer(f"লিংক তৈরি করা যায়নি। বটকে Admin ও Invite Link permission দিন।\nকারণ: {e}")
         return
 
-    link_name = f"{target['title']} #{datetime.now().strftime('%d%m%H%M%S')}"
-    db.execute(
+    clean_name = custom_name.strip()[:32]
+    cur = db.execute(
         "INSERT INTO links(owner_id,chat_id,invite_url,name,created_at) VALUES(?,?,?,?,?)",
-        (uid, target["chat_id"], invite.invite_link, link_name, now_iso())
+        (uid, target["chat_id"], invite.invite_link, clean_name, now_iso())
     )
     db.commit()
+    link_id = cur.lastrowid
 
     await message.answer(
-        f"✅ <b>তোমার Invite Link তৈরি হয়েছে</b>\n\n"
-        f"চ্যানেল/গ্রুপ: <b>{target['title']}</b>\n"
-        f"লিংক: <code>{invite.invite_link}</code>\n\n"
-        f"এই লিংক দিয়ে কেউ Join করলে {PENDING_HOURS} ঘণ্টা যাচাইয়ের পর Referral Credit যুক্ত হবে।",
+        f"✅ <b>Link Created</b>\n"
+        f"<b>Name:</b> {clean_name}\n\n"
+        f"{invite.invite_link}",
+        reply_markup=created_link_keyboard(link_id, invite.invite_link),
         parse_mode=ParseMode.HTML
     )
+
+
+async def link_action_callback(call: CallbackQuery):
+    data = call.data
+    if data == "link:cancel":
+        pending_inputs.pop(call.from_user.id, None)
+        await call.answer("Cancelled")
+        if call.message:
+            try:
+                await call.message.delete()
+            except Exception:
+                pass
+            await call.message.answer("⬅️ <b>Dashboard</b>", reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
+        return
+
+    if data == "link:dashboard":
+        pending_inputs.pop(call.from_user.id, None)
+        await call.answer()
+        if call.message:
+            rate = money(setting("member_rate", str(DEFAULT_RATE)))
+            uid = call.from_user.id
+            unit = get_refs_per_count()
+            counted = owner_counted_units(uid)
+            pending = db.execute(
+                "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
+            ).fetchone()["n"]
+            payable = money(pending // unit) * rate
+            text = (
+                "👤 <b>My Dashboard</b>\n\n"
+                f"✅ Counted Members: <b>{counted}</b>\n"
+                f"⏳ Pending 24H: <b>{pending}</b>\n"
+                f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
+                f"💰 Pending Earning: <b>{fmt(payable)}</b>\n"
+                "━━━━━━━━━━━━━━\n"
+                f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
+                f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
+            )
+            await call.message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
+        return
+
+    if data.startswith("link:copy:"):
+        link_id = int(data.split(":")[2])
+        row = db.execute(
+            "SELECT invite_url FROM links WHERE id=? AND owner_id=?",
+            (link_id, call.from_user.id)
+        ).fetchone()
+        if not row:
+            await call.answer("Link not found", show_alert=True)
+            return
+        await call.answer("📋 Link নিচে দেওয়া হলো, ট্যাপ করে কপি করুন!", show_alert=False)
+        if call.message:
+            await call.message.answer(f"📋 <code>{row['invite_url']}</code>", parse_mode=ParseMode.HTML)
 
 
 async def show_links(message: Message):
@@ -473,6 +555,21 @@ async def handle_text_input(message: Message) -> bool:
         pending_inputs.pop(uid, None)
         return False
     step = state["step"]
+
+    if step == "create_link_name":
+        menu_buttons = {
+            "➕ Create Link", "🔗 My Link List", "🗑️ Delete Link",
+            "💸 Withdraw", "👤 My Account", "🔄 Refresh", "📢 Official Channel"
+        }
+        if text in menu_buttons:
+            pending_inputs.pop(uid, None)
+            return False
+        if len(text) < 1 or len(text) > 32:
+            await message.answer("⚠️ নাম অবশ্যই 1 থেকে 32 characters-এর মধ্যে হতে হবে। আবার লিখুন:")
+            return True
+        pending_inputs.pop(uid, None)
+        await finalize_create_link(message, text)
+        return True
 
     if step == "withdraw_amount":
         amount = money(text)
@@ -619,13 +716,23 @@ async def handle_text_input(message: Message) -> bool:
         return True
 
     if step == "admin_balance" and is_admin(uid):
+        parts = text.split(maxsplit=2)
+        if len(parts) < 2:
+            await message.answer(
+                "ফরম্যাট: <code>@username AMOUNT NOTE</code> অথবা <code>USER_ID AMOUNT NOTE</code>\n"
+                "উদাহরণ: <code>@Rostom_1234 5000 bonus</code>",
+                parse_mode=ParseMode.HTML
+            )
+            return True
+        target_id = resolve_user_id(parts[0])
+        if not target_id:
+            await message.answer(
+                f"❌ <code>{parts[0]}</code> ইউজারটি ডাটাবেজে পাওয়া যায়নি। ইউজারকে বটে একবার <code>/start</code> দিতে বলুন অথবা <code>USER_ID</code> ব্যবহার করুন।",
+                parse_mode=ParseMode.HTML
+            )
+            pending_inputs.pop(uid, None)
+            return True
         try:
-            parts = text.split(maxsplit=2)
-            if len(parts) < 2:
-                raise ValueError("Missing arguments")
-            target_id = resolve_user_id(parts[0])
-            if not target_id:
-                raise ValueError("User not found")
             amount = money(parts[1])
             note = parts[2] if len(parts) > 2 else "Admin adjustment"
             adjust_balance(target_id, amount, "admin_add" if amount >= 0 else "admin_deduct", note)
@@ -633,8 +740,8 @@ async def handle_text_input(message: Message) -> bool:
                 f"✅ Balance updated!\nUser ID: <code>{target_id}</code>\nNew Balance: <b>{fmt(user_balance(target_id))}</b>",
                 parse_mode=ParseMode.HTML
             )
-        except Exception:
-            await message.answer("ফরম্যাট: USER_ID_OR_USERNAME AMOUNT NOTE\nউদাহরণ: <code>@Rostom_1234 5000 bonus</code> বা <code>5635425261 5000 bonus</code>", parse_mode=ParseMode.HTML)
+        except Exception as e:
+            await message.answer(f"❌ Balance update হয়নি। কারণ: {e}")
         pending_inputs.pop(uid, None)
         return True
 
@@ -1036,7 +1143,7 @@ async def text_router(message: Message):
         return
     text = message.text.strip()
     if text == "➕ Create Link":
-        await create_link(message)
+        await create_link_prompt(message)
     elif text == "🔗 My Link List":
         await show_links(message)
     elif text == "🗑️ Delete Link":
@@ -1062,6 +1169,7 @@ async def main():
     dp.message.register(admin_panel, Command("admin"))
     dp.message.register(text_router, F.text)
     dp.callback_query.register(verify_channel, F.data == "channel:verify")
+    dp.callback_query.register(link_action_callback, F.data.startswith("link:"))
     dp.callback_query.register(admin_callback, F.data.startswith("adm:"))
     dp.callback_query.register(group_toggle, F.data.startswith("grp:toggle:"))
     dp.callback_query.register(delete_link_callback, F.data.startswith("del:"))
