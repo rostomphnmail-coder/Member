@@ -402,11 +402,11 @@ async def finalize_create_link(message: Message, custom_name: str):
         invite = await bot.create_chat_invite_link(
             chat_id=target["chat_id"],
             name=f"ref-{uid}-{ts}",
-            creates_join_request=False
+            creates_join_request=True
         )
     except Exception as e:
-        log.exception("Invite link creation failed for chat %s", target["chat_id"])
-        await message.answer(f"লিংক তৈরি করা যায়নি। বটকে Admin ও Invite Link permission দিন।\nকারণ: {e}")
+        log.exception("Join request link creation failed for chat %s", target["chat_id"])
+        await message.answer(f"Join Request লিংক তৈরি করা যায়নি। বটকে Admin ও Invite Link permission দিন।\nকারণ: {e}")
         return
 
     clean_name = custom_name.strip()[:32]
@@ -418,8 +418,9 @@ async def finalize_create_link(message: Message, custom_name: str):
     link_id = cur.lastrowid
 
     await message.answer(
-        f"✅ <b>Link Created</b>\n"
-        f"<b>Name:</b> {clean_name}\n\n"
+        f"✅ <b>Join Request Link Created</b>\n"
+        f"<b>Name:</b> {clean_name}\n"
+        f"<b>Type:</b> Join Request Link\n\n"
         f"{invite.invite_link}",
         reply_markup=created_link_keyboard(link_id, invite.invite_link),
         parse_mode=ParseMode.HTML
@@ -474,12 +475,12 @@ async def show_links(message: Message):
     if not rows:
         await message.answer("তোমার কোনো Link তৈরি করা হয়নি।")
         return
-    lines = ["🔗 <b>MY LINK LIST</b>\n"]
+    lines = ["🔗 <b>MY LINK LIST (JOIN REQUEST)</b>\n"]
     for r in rows:
         joined = db.execute("SELECT COUNT(*) n FROM referrals WHERE link_id=?", (r["id"],)).fetchone()["n"]
         status = "Active" if r["active"] else "Deleted"
         lines.append(
-            f"<b>{r['id']}.</b> {r['name']} | Join: {joined} | {status}\n<code>{r['invite_url']}</code>"
+            f"<b>{r['id']}.</b> {r['name']} | Request/Join: {joined} | {status}\n<code>{r['invite_url']}</code>"
         )
     await message.answer("\n\n".join(lines), parse_mode=ParseMode.HTML)
 
