@@ -469,6 +469,9 @@ async def handle_text_input(message: Message) -> bool:
     if not state:
         return False
     text = (message.text or "").strip()
+    if text.startswith("/"):
+        pending_inputs.pop(uid, None)
+        return False
     step = state["step"]
 
     if step == "withdraw_amount":
@@ -803,6 +806,7 @@ async def verify_channel(call: CallbackQuery):
 async def admin_panel(message: Message):
     if not is_admin(message.from_user.id):
         return
+    pending_inputs.pop(message.from_user.id, None)
     await message.answer("⚙️ <b>ADMIN CONTROL PANEL</b>", reply_markup=admin_keyboard(), parse_mode=ParseMode.HTML)
 
 
@@ -1014,6 +1018,7 @@ async def withdrawal_action(call: CallbackQuery):
 
 
 async def start(message: Message):
+    pending_inputs.pop(message.from_user.id, None)
     if not is_admin(message.from_user.id) and not await is_official_member(message.from_user.id):
         await send_force_join(message)
         return
