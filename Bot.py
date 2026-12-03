@@ -6,6 +6,7 @@ Python 3.10+ | aiogram 3 | SQLite
 import asyncio
 import logging
 import os
+import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -23,8 +24,8 @@ BOT_TOKEN = "9234602710:AAFxqNzk-bzu_KUgU9DMbHlCu1N2V6yeepg"
 ADMIN_IDS = {1594704074, 5635425261}
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
-OFFICIAL_CHANNEL = os.getenv("OFFICIAL_CHANNEL", "@YourOfficialChannel").strip()
-OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "").strip()
+DEFAULT_OFFICIAL_CHANNEL = os.getenv("OFFICIAL_CHANNEL", "").strip()
+DEFAULT_OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "").strip()
 DEFAULT_RATE = Decimal(os.getenv("MEMBER_RATE", "1.00"))
 MIN_WITHDRAW = Decimal(os.getenv("MIN_WITHDRAW", "100"))
 PENDING_HOURS = int(os.getenv("PENDING_HOURS", "24"))
@@ -72,6 +73,7 @@ def init_db():
     );
     CREATE TABLE IF NOT EXISTS groups(
       chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, invite_url TEXT,
+      max_members INTEGER NOT NULL DEFAULT 0,
       active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS links(
@@ -101,9 +103,14 @@ def init_db():
     );
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     """)
+    cols = [r["name"] for r in db.execute("PRAGMA table_info(groups)").fetchall()]
+    if "max_members" not in cols:
+        db.execute("ALTER TABLE groups ADD COLUMN max_members INTEGER NOT NULL DEFAULT 0")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('member_rate',?)", (str(DEFAULT_RATE),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('channel_bonus','0.00')")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('min_withdraw',?)", (str(MIN_WITHDRAW),))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel',?)", (DEFAULT_OFFICIAL_CHANNEL,))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel_url',?)", (DEFAULT_OFFICIAL_CHANNEL_URL,))
     db.commit()
 
 
@@ -118,6 +125,14 @@ def set_setting(key: str, value: str):
         (key, value)
     )
     db.commit()
+
+
+def get_official_channel() -> str:
+    return setting("official_channel", DEFAULT_OFFICIAL_CHANNEL).strip()
+
+
+def get_official_channel_url() -> str:
+    return setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL).strip()
 
 
 def ensure_user(user):
@@ -160,11 +175,28 @@ def adjust_balance(user_id: int, amount: Decimal, kind: str, note: str):
     db.commit()
 
 
+def chat_member_count(chat_id: int) -> int:
+    row = db.execute("SELECT COUNT(*) n FROM referrals WHERE chat_id=?", (chat_id,)).fetchone()
+    return int(row["n"]) if row else 0
+
+
+def available_chats():
+    rows = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY chat_id").fetchall()
+    eligible = []
+    for r in rows:
+        limit = int(r["max_members"] or 0)
+        if limit > 0 and chat_member_count(r["chat_id"]) >= limit:
+            continue
+        eligible.append(r)
+    return eligible
+
+
 async def is_official_member(user_id: int) -> bool:
-    if not OFFICIAL_CHANNEL:
+    ch = get_official_channel()
+    if not ch:
         return True
     try:
-        member = await bot.get_chat_member(OFFICIAL_CHANNEL, user_id)
+        member = await bot.get_chat_member(ch, user_id)
         return member.status in (
             ChatMemberStatus.MEMBER,
             ChatMemberStatus.ADMINISTRATOR,
@@ -176,20 +208,23 @@ async def is_official_member(user_id: int) -> bool:
         return False
 
 
-async def send_force_join(message_or_call):
-    url = OFFICIAL_CHANNEL_URL or (
-        f"[https://t.me/](https://t.me/){OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "[https://t.me/](https://t.me/)"
-    )
+def build_official_channel_keyboard():
+    ch = get_official_channel()
+    ch_url = get_official_channel_url()
+    url = ch_url or (f"https://t.me/{ch.lstrip('@')}" if ch.startswith("@") else "")
     rows = []
-    if OFFICIAL_CHANNEL_URL or OFFICIAL_CHANNEL.startswith("@"):
+    if url:
         rows.append([InlineKeyboardButton(text="📢 Join Official Channel", url=url)])
     rows.append([InlineKeyboardButton(text="✅ Joined — Verify", callback_data="channel:verify")])
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
+
+async def send_force_join(message_or_call):
     text = (
         "⚠️ <b>বট ব্যবহার করতে হলে আগে আমাদের Official Channel-এ Join করতে হবে!</b>\n\n"
         "নিচের বাটনে ক্লিক করে চ্যানেলে Join করুন, তারপর <b>✅ Joined — Verify</b> চাপুন।"
     )
+    kb = build_official_channel_keyboard()
     if isinstance(message_or_call, CallbackQuery):
         if message_or_call.message:
             await message_or_call.message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
@@ -217,17 +252,18 @@ def admin_keyboard():
         ],
         [
             InlineKeyboardButton(text="📋 Groups/Channels", callback_data="adm:groups"),
-            InlineKeyboardButton(text="👥 Users", callback_data="adm:users")
+            InlineKeyboardButton(text="📢 Set Official Channel", callback_data="adm:setofficial")
         ],
         [
-            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance"),
-            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate")
+            InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
+            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance")
         ],
         [
-            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals"),
-            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats")
+            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate"),
+            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals")
         ],
         [
+            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats"),
             InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast")
         ]
     ])
@@ -258,53 +294,43 @@ async def send_dashboard(message: Message):
 
 async def create_link(message: Message):
     uid = message.from_user.id
-    rows = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY chat_id").fetchall()
-    if not rows:
+    all_active = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY chat_id").fetchall()
+    if not all_active:
         await message.answer("এখনো কোনো Active Group/Channel যুক্ত করা হয়নি। Admin-কে Group/Channel যোগ করতে বলুন।")
         return
 
-    created_items = []
-    failed_items = []
-    ts = int(datetime.now(timezone.utc).timestamp())
-
-    for idx, target in enumerate(rows):
-        try:
-            invite = await bot.create_chat_invite_link(
-                chat_id=target["chat_id"],
-                name=f"ref-{uid}-{ts}-{idx}",
-                creates_join_request=False
-            )
-            link_name = f"{target['title']} #{datetime.now().strftime('%d%m%H%M%S')}"
-            db.execute(
-                "INSERT INTO links(owner_id,chat_id,invite_url,name,created_at) VALUES(?,?,?,?,?)",
-                (uid, target["chat_id"], invite.invite_link, link_name, now_iso())
-            )
-            created_items.append((target["title"], invite.invite_link))
-        except Exception as e:
-            log.exception("Invite link creation failed for chat %s", target["chat_id"])
-            failed_items.append(f"{target['title']}: {e}")
-
-    db.commit()
-
-    if not created_items:
-        err_text = "\n".join(failed_items)
-        await message.answer(
-            f"কোনো Channel/Group-এর লিংক তৈরি করা যায়নি। বটকে Admin ও Invite Link permission দিন।\n\n{err_text}"
-        )
+    eligible = available_chats()
+    if not eligible:
+        await message.answer("সব Active Channel/Group-এর Member Limit পূর্ণ হয়ে গেছে। নতুন লিংক তৈরি করা যাচ্ছে না।")
         return
 
-    lines = ["✅ <b>তোমার সব Active Channel/Group-এর Invite Link তৈরি হয়েছে</b>\n"]
-    for title, url in created_items:
-        lines.append(f"📌 <b>{title}</b>\n<code>{url}</code>")
+    target = random.choice(eligible)
+    ts = int(datetime.now(timezone.utc).timestamp())
+    try:
+        invite = await bot.create_chat_invite_link(
+            chat_id=target["chat_id"],
+            name=f"ref-{uid}-{ts}",
+            creates_join_request=False
+        )
+    except Exception as e:
+        log.exception("Invite link creation failed for chat %s", target["chat_id"])
+        await message.answer(f"লিংক তৈরি করা যায়নি। বটকে Admin ও Invite Link permission দিন।\nকারণ: {e}")
+        return
 
-    lines.append(
-        f"\nএই লিংকগুলো দিয়ে কেউ Join করলে {PENDING_HOURS} ঘণ্টা যাচাইয়ের পর Referral Credit যুক্ত হবে।"
+    link_name = f"{target['title']} #{datetime.now().strftime('%d%m%H%M%S')}"
+    db.execute(
+        "INSERT INTO links(owner_id,chat_id,invite_url,name,created_at) VALUES(?,?,?,?,?)",
+        (uid, target["chat_id"], invite.invite_link, link_name, now_iso())
     )
+    db.commit()
 
-    if failed_items:
-        lines.append("\n⚠️ <b>কিছু জায়গায় লিংক তৈরি হয়নি:</b>\n" + "\n".join(failed_items))
-
-    await message.answer("\n\n".join(lines), parse_mode=ParseMode.HTML)
+    await message.answer(
+        f"✅ <b>তোমার Invite Link তৈরি হয়েছে</b>\n\n"
+        f"চ্যানেল/গ্রুপ: <b>{target['title']}</b>\n"
+        f"লিংক: <code>{invite.invite_link}</code>\n\n"
+        f"এই লিংক দিয়ে কেউ Join করলে {PENDING_HOURS} ঘণ্টা যাচাইয়ের পর Referral Credit যুক্ত হবে।",
+        parse_mode=ParseMode.HTML
+    )
 
 
 async def show_links(message: Message):
@@ -372,6 +398,22 @@ async def withdraw_start(message: Message):
     pending_inputs[message.from_user.id] = {"step": "withdraw_amount"}
 
 
+def parse_chat_add_input(raw: str):
+    parts = raw.strip().split()
+    if len(parts) < 2:
+        raise ValueError("Missing chat_id or name")
+    chat_id = int(parts[0])
+    max_members = 0
+    if len(parts) >= 3 and parts[-1].isdigit():
+        max_members = int(parts[-1])
+        title = " ".join(parts[1:-1]).strip()
+    else:
+        title = " ".join(parts[1:]).strip()
+    if not title or max_members < 0:
+        raise ValueError("Invalid title or limit")
+    return chat_id, title, max_members
+
+
 async def handle_text_input(message: Message) -> bool:
     uid = message.from_user.id
     state = pending_inputs.get(uid)
@@ -423,60 +465,69 @@ async def handle_text_input(message: Message) -> bool:
                 log.exception("Could not notify admin")
         return True
 
-    if step == "admin_addgroup" and is_admin(uid):
+    if step in ("admin_addgroup", "admin_addchannel") and is_admin(uid):
+        kind_label = "Group" if step == "admin_addgroup" else "Channel"
         try:
-            parts = text.split(maxsplit=1)
-            chat_id = int(parts[0])
-            title = parts[1].strip() if len(parts) > 1 else str(chat_id)
+            chat_id, title, max_members = parse_chat_add_input(text)
             me = await bot.get_me()
             bot_member = await bot.get_chat_member(chat_id, me.id)
             if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
                 await message.answer(
-                    "⚠️ বট এখনো এই Group-এ <b>Admin</b> নয়!\n"
-                    "আগে বটকে Group-এ Admin দিন, তারপর আবার চেষ্টা করুন।",
+                    f"⚠️ বট এখনো এই {kind_label}-এ <b>Admin</b> নয়!\n"
+                    f"আগে বটকে {kind_label}-এ Admin (Invite Link permission সহ) দিন, তারপর আবার চেষ্টা করুন।",
                     parse_mode=ParseMode.HTML
                 )
                 pending_inputs.pop(uid, None)
                 return True
             db.execute(
-                """INSERT INTO groups(chat_id,title,created_at) VALUES(?,?,?)
-                   ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,active=1""",
-                (chat_id, title, now_iso())
+                """INSERT INTO groups(chat_id,title,max_members,created_at) VALUES(?,?,?,?)
+                   ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title, max_members=excluded.max_members, active=1""",
+                (chat_id, title, max_members, now_iso())
             )
             db.commit()
-            await message.answer(f"✅ Group যুক্ত হয়েছে: <b>{title}</b>", parse_mode=ParseMode.HTML)
-        except Exception:
-            await message.answer("ফরম্যাট: -1001234567890 Group Name")
-        pending_inputs.pop(uid, None)
-        return True
-
-    if step == "admin_addchannel" and is_admin(uid):
-        try:
-            parts = text.split(maxsplit=1)
-            chat_id = int(parts[0])
-            title = parts[1].strip() if len(parts) > 1 else str(chat_id)
-            me = await bot.get_me()
-            bot_member = await bot.get_chat_member(chat_id, me.id)
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                await message.answer(
-                    "⚠️ বট এখনো এই Channel-এ <b>Admin</b> নয়!\n"
-                    "আগে বটকে Channel-এ Admin (Invite Link permission সহ) দিন, তারপর আবার চেষ্টা করুন।",
-                    parse_mode=ParseMode.HTML
-                )
-                pending_inputs.pop(uid, None)
-                return True
-            db.execute(
-                """INSERT INTO groups(chat_id,title,created_at) VALUES(?,?,?)
-                   ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,active=1""",
-                (chat_id, title, now_iso())
-            )
-            db.commit()
+            limit_txt = str(max_members) if max_members > 0 else "Unlimited"
             await message.answer(
-                f"✅ Channel যুক্ত হয়েছে: <b>{title}</b> (<code>{chat_id}</code>)",
+                f"✅ {kind_label} যুক্ত হয়েছে: <b>{title}</b>\n"
+                f"ID: <code>{chat_id}</code> | Limit: <b>{limit_txt}</b>",
                 parse_mode=ParseMode.HTML
             )
         except Exception as e:
-            await message.answer(f"ফরম্যাট: -1001234567890 Channel Name\nকারণ: {e}")
+            await message.answer(
+                f"ফরম্যাট: -1001234567890 {kind_label} Name 5000\n"
+                f"(Limit না দিলে 0 ধরা হবে)\nকারণ: {e}"
+            )
+        pending_inputs.pop(uid, None)
+        return True
+
+    if step == "admin_setofficial" and is_admin(uid):
+        parts = text.split()
+        ch_val = parts[0].strip()
+        ch_url = parts[1].strip() if len(parts) > 1 else ""
+        if not ch_val:
+            await message.answer("Channel ID বা @username দিন।")
+            return True
+        try:
+            chat_lookup = int(ch_val) if ch_val.lstrip("-").isdigit() else ch_val
+            me = await bot.get_me()
+            bot_member = await bot.get_chat_member(chat_lookup, me.id)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                await message.answer(
+                    "⚠️ বট এখনো এই Official Channel-এ <b>Admin</b> নয়!\n"
+                    "আগে বটকে চ্যানেলে Admin দিন, তারপর আবার সেট করুন।",
+                    parse_mode=ParseMode.HTML
+                )
+                pending_inputs.pop(uid, None)
+                return True
+            set_setting("official_channel", str(chat_lookup))
+            set_setting("official_channel_url", ch_url)
+            await message.answer(
+                f"✅ Official Channel সেট হয়েছে: <code>{chat_lookup}</code>",
+                parse_mode=ParseMode.HTML
+            )
+        except Exception as e:
+            await message.answer(
+                f"Official Channel সেট করা যায়নি। বটকে চ্যানেলে Admin দিয়ে সঠিক @username বা -100 ID দিন।\nকারণ: {e}"
+            )
         pending_inputs.pop(uid, None)
         return True
 
@@ -592,22 +643,15 @@ async def verification_worker():
 
 
 async def official_channel(message: Message):
-    if not OFFICIAL_CHANNEL:
+    if not get_official_channel():
         await message.answer("Official Channel এখনো Admin সেট করেনি।")
         return
-    url = OFFICIAL_CHANNEL_URL or (
-        f"[https://t.me/](https://t.me/){OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "[https://t.me/](https://t.me/)"
-    )
-    rows = []
-    if OFFICIAL_CHANNEL_URL or OFFICIAL_CHANNEL.startswith("@"):
-        rows.append([InlineKeyboardButton(text="📢 Join Channel", url=url)])
-    rows.append([InlineKeyboardButton(text="✅ Verify Join", callback_data="channel:verify")])
-    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    kb = build_official_channel_keyboard()
     await message.answer("Official Channel-এ Join করে Verify Join চাপুন।", reply_markup=kb)
 
 
 async def verify_channel(call: CallbackQuery):
-    if not OFFICIAL_CHANNEL:
+    if not get_official_channel():
         await call.answer("Channel সেট করা হয়নি।", show_alert=True)
         return
     joined = await is_official_member(call.from_user.id)
@@ -648,8 +692,8 @@ async def admin_callback(call: CallbackQuery):
         await call.message.answer(
             "👥 <b>Add Group</b>\n\n"
             "আগে বটকে Group-এ <b>Admin</b> দিন।\n"
-            "তারপর Group Chat ID এবং নাম দিন:\n"
-            "উদাহরণ: <code>-1001234567890 Group A</code>",
+            "তারপর Group Chat ID, নাম এবং Limit (শেষে সংখ্যা) দিন:\n"
+            "উদাহরণ: <code>-1001234567890 Group A 5000</code>",
             parse_mode=ParseMode.HTML
         )
     elif data == "adm:addchannel":
@@ -657,8 +701,19 @@ async def admin_callback(call: CallbackQuery):
         await call.message.answer(
             "📢 <b>Add Channel</b>\n\n"
             "আগে অবশ্যই বটকে Channel-এ <b>Admin</b> (Invite Link permission সহ) দিন।\n"
-            "তারপর Channel Chat ID এবং নাম দিন:\n"
-            "উদাহরণ: <code>-1001234567890 My Channel</code>",
+            "তারপর Channel Chat ID, নাম এবং Limit (শেষে সংখ্যা) দিন:\n"
+            "উদাহরণ: <code>-1001234567890 My Channel 5000</code>",
+            parse_mode=ParseMode.HTML
+        )
+    elif data == "adm:setofficial":
+        pending_inputs[call.from_user.id] = {"step": "admin_setofficial"}
+        current = get_official_channel() or "Not Set"
+        await call.message.answer(
+            "📢 <b>Set Official Channel</b>\n\n"
+            f"বর্তমান Official Channel: <code>{current}</code>\n"
+            "আগে বটকে চ্যানেলে <b>Admin</b> দিন।\n"
+            "তারপর Channel ID বা @username দিন (চাইলে শেষে Join Link URL):\n"
+            "উদাহরণ: <code>@mychannel</code> অথবা <code>-1001234567890 https://t.me/+xxxx</code>",
             parse_mode=ParseMode.HTML
         )
     elif data == "adm:groups":
@@ -667,6 +722,9 @@ async def admin_callback(call: CallbackQuery):
             await call.message.answer("কোনো Group/Channel নেই।")
         else:
             for r in rows:
+                used = chat_member_count(r["chat_id"])
+                limit = int(r["max_members"] or 0)
+                limit_info = f"{used}/{limit}" if limit > 0 else f"{used}/Unlimited"
                 kb = InlineKeyboardMarkup(inline_keyboard=[[
                     InlineKeyboardButton(
                         text="Deactivate" if r["active"] else "Activate",
@@ -674,8 +732,10 @@ async def admin_callback(call: CallbackQuery):
                     )
                 ]])
                 await call.message.answer(
-                    f"{r['title']} ({r['chat_id']}) — {'Active' if r['active'] else 'Inactive'}",
-                    reply_markup=kb
+                    f"{r['title']} (<code>{r['chat_id']}</code>)\n"
+                    f"Members: <b>{limit_info}</b> | {'Active' if r['active'] else 'Inactive'}",
+                    reply_markup=kb,
+                    parse_mode=ParseMode.HTML
                 )
     elif data == "adm:rate":
         pending_inputs[call.from_user.id] = {"step": "admin_rate"}
