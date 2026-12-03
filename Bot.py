@@ -6,7 +6,6 @@ Python 3.10+ | aiogram 3 | SQLite
 import asyncio
 import logging
 import os
-import random
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -113,6 +112,7 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('min_withdraw',?)", (str(MIN_WITHDRAW),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel',?)", (DEFAULT_OFFICIAL_CHANNEL,))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel_url',?)", (DEFAULT_OFFICIAL_CHANNEL_URL,))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('link_rr_index','0')")
     if DEFAULT_OFFICIAL_CHANNEL_URL and not setting("official_channel_url", "").strip():
         set_setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL)
     db.commit()
@@ -208,7 +208,7 @@ def chat_member_count(chat_id: int) -> int:
 
 
 def available_chats():
-    rows = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY chat_id").fetchall()
+    rows = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY created_at ASC, chat_id ASC").fetchall()
     eligible = []
     for r in rows:
         limit = int(r["max_members"] or 0)
@@ -216,6 +216,16 @@ def available_chats():
             continue
         eligible.append(r)
     return eligible
+
+
+def pick_next_chat(eligible: list):
+    try:
+        idx = int(setting("link_rr_index", "0"))
+    except ValueError:
+        idx = 0
+    chosen = eligible[idx % len(eligible)]
+    set_setting("link_rr_index", str((idx + 1) % len(eligible)))
+    return chosen
 
 
 def owner_credited_refs(owner_id: int) -> int:
@@ -293,7 +303,7 @@ def created_link_keyboard(link_id: int, invite_url: str):
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="🟢 OPEN LINK", url=invite_url)],
         [InlineKeyboardButton(text="📋 COPY LINK", callback_data=f"link:copy:{link_id}")],
-        [InlineKeyboardButton(text="⬅️ Dashboard", callback_data="link:dashboard")]
+        [InlineKeyboardButton(text="⬅️ BACK", callback_data="link:back")]
     ])
 
 
@@ -384,7 +394,7 @@ async def finalize_create_link(message: Message, custom_name: str):
         await message.answer("সব Active Channel/Group-এর Member Limit পূর্ণ হয়ে গেছে। নতুন লিংক তৈরি করা যাচ্ছে না।")
         return
 
-    target = random.choice(eligible)
+    target = pick_next_chat(eligible)
     ts = int(datetime.now(timezone.utc).timestamp())
     try:
         invite = await bot.create_chat_invite_link(
@@ -416,20 +426,9 @@ async def finalize_create_link(message: Message, custom_name: str):
 
 async def link_action_callback(call: CallbackQuery):
     data = call.data
-    if data == "link:cancel":
+    if data in ("link:cancel", "link:back"):
         pending_inputs.pop(call.from_user.id, None)
-        await call.answer("Cancelled")
-        if call.message:
-            try:
-                await call.message.delete()
-            except Exception:
-                pass
-            await call.message.answer("⬅️ <b>Dashboard</b>", reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
-        return
-
-    if data == "link:dashboard":
-        pending_inputs.pop(call.from_user.id, None)
-        await call.answer()
+        await call.answer("Back")
         if call.message:
             rate = money(setting("member_rate", str(DEFAULT_RATE)))
             uid = call.from_user.id
