@@ -20,7 +20,7 @@ from aiogram.types import (
 from aiogram.client.default import DefaultBotProperties
 
 BOT_TOKEN = "9234602710:AAFxqNzk-bzu_KUgU9DMbHlCu1N2V6yeepg"
-ADMIN_IDS = {1594704074, 5635425261}
+ADMIN_IDS = {1594704074, 5635425261, 8467555566}
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 LOCKED_OFFICIAL_CHANNEL_URL = "https://t.me/+ZS2tJdtjyMEyMTI1"
@@ -947,6 +947,10 @@ async def admin_callback(call: CallbackQuery):
                     InlineKeyboardButton(
                         text="Deactivate" if r["active"] else "Activate",
                         callback_data=f"grp:toggle:{r['chat_id']}"
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑️ Remove",
+                        callback_data=f"grp:remove:{r['chat_id']}"
                     )
                 ]])
                 await call.message.answer(
@@ -1023,6 +1027,33 @@ async def group_toggle(call: CallbackQuery):
     db.execute("UPDATE groups SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE chat_id=?", (chat_id,))
     db.commit()
     await call.answer("Group status updated")
+
+
+async def group_remove(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Access denied", show_alert=True)
+        return
+    chat_id = int(call.data.split(":")[2])
+    row = db.execute("SELECT title FROM groups WHERE chat_id=?", (chat_id,)).fetchone()
+    if not row:
+        await call.answer("Channel/Group পাওয়া যায়নি।", show_alert=True)
+        return
+    active_links = db.execute("SELECT id, invite_url FROM links WHERE chat_id=? AND active=1", (chat_id,)).fetchall()
+    for l in active_links:
+        try:
+            await bot.revoke_chat_invite_link(chat_id, l["invite_url"])
+        except Exception:
+            pass
+    db.execute("UPDATE links SET active=0 WHERE chat_id=?", (chat_id,))
+    db.execute("DELETE FROM groups WHERE chat_id=?", (chat_id,))
+    set_setting("link_rr_index", "0")
+    db.commit()
+    await call.answer("Removed", show_alert=True)
+    if call.message:
+        await call.message.edit_text(
+            f"🗑️ <b>{row['title']}</b> (<code>{chat_id}</code>) রিমুভ করা হয়েছে।",
+            parse_mode=ParseMode.HTML
+        )
 
 
 async def delete_link_callback(call: CallbackQuery):
@@ -1135,6 +1166,7 @@ async def main():
     dp.callback_query.register(link_action_callback, F.data.startswith("link:"))
     dp.callback_query.register(admin_callback, F.data.startswith("adm:"))
     dp.callback_query.register(group_toggle, F.data.startswith("grp:toggle:"))
+    dp.callback_query.register(group_remove, F.data.startswith("grp:remove:"))
     dp.callback_query.register(delete_link_callback, F.data.startswith("del:"))
     dp.callback_query.register(withdrawal_action, F.data.startswith("wd:"))
     dp.chat_member.register(process_join)
