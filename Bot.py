@@ -154,12 +154,16 @@ def get_refs_per_count() -> int:
 
 
 def get_official_channel() -> str:
-    return setting("official_channel", DEFAULT_OFFICIAL_CHANNEL).strip()
+    return setting("official_channel", "").strip()
 
 
 def get_official_channel_url() -> str:
-    val = setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL).strip()
-    return val or DEFAULT_OFFICIAL_CHANNEL_URL
+    return setting("official_channel_url", "").strip()
+
+
+def clear_official_channel():
+    set_setting("official_channel", "")
+    set_setting("official_channel_url", "")
 
 
 def ensure_user(user):
@@ -318,19 +322,22 @@ def admin_keyboard():
             InlineKeyboardButton(text="📢 Set Official Channel", callback_data="adm:setofficial")
         ],
         [
-            InlineKeyboardButton(text="🔢 Refs Per Count", callback_data="adm:refcount"),
-            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate")
+            InlineKeyboardButton(text="🗑️ Remove Official Channel", callback_data="adm:delofficial"),
+            InlineKeyboardButton(text="🔢 Refs Per Count", callback_data="adm:refcount")
         ],
         [
-            InlineKeyboardButton(text="📉 Min Withdraw", callback_data="adm:minwithdraw"),
-            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance")
+            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate"),
+            InlineKeyboardButton(text="📉 Min Withdraw", callback_data="adm:minwithdraw")
         ],
         [
-            InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
-            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals")
+            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance"),
+            InlineKeyboardButton(text="👥 Users", callback_data="adm:users")
         ],
         [
-            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats"),
+            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals"),
+            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats")
+        ],
+        [
             InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast")
         ]
     ])
@@ -648,6 +655,11 @@ async def handle_text_input(message: Message) -> bool:
         return True
 
     if step == "admin_setofficial" and is_admin(uid):
+        if text.lower() in ("none", "clear", "delete", "remove"):
+            clear_official_channel()
+            pending_inputs.pop(uid, None)
+            await message.answer("🗑️ Official Channel ডিলিট/রিমুভ করা হয়েছে।")
+            return True
         parts = text.split()
         ch_val = parts[0].strip()
         ch_url = parts[1].strip() if len(parts) > 1 else get_official_channel_url()
@@ -949,9 +961,15 @@ async def admin_callback(call: CallbackQuery):
             f"বর্তমান Join Link: {cur_url}\n\n"
             "আগে বটকে চ্যানেলে <b>Admin</b> দিন।\n"
             "তারপর Channel ID বা @username দিন (চাইলে শেষে Join Link URL):\n"
-            "উদাহরণ: <code>-1001234567890 https://t.me/+GNeORhrppWAxNzNl</code>",
+            "উদাহরণ: <code>-1001234567890 https://t.me/+GNeORhrppWAxNzNl</code>\n"
+            "রিমুভ করতে চাইলে লিখুন: <code>none</code>",
             parse_mode=ParseMode.HTML
         )
+    elif data == "adm:delofficial":
+        pending_inputs.pop(call.from_user.id, None)
+        clear_official_channel()
+        await call.answer("Official Channel removed", show_alert=True)
+        await call.message.answer("🗑️ <b>Official Channel ডিলিট/রিমুভ করা হয়েছে।</b>", parse_mode=ParseMode.HTML)
     elif data == "adm:refcount":
         pending_inputs[call.from_user.id] = {"step": "admin_refcount"}
         cur_unit = get_refs_per_count()
