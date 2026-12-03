@@ -23,8 +23,9 @@ BOT_TOKEN = "9234602710:AAFxqNzk-bzu_KUgU9DMbHlCu1N2V6yeepg"
 ADMIN_IDS = {1594704074, 5635425261}
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
+LOCKED_OFFICIAL_CHANNEL_URL = "https://t.me/+ZS2tJdtjyMEyMTI1"
 DEFAULT_OFFICIAL_CHANNEL = os.getenv("OFFICIAL_CHANNEL", "").strip()
-DEFAULT_OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "https://t.me/+GNeORhrppWAxNzNl").strip()
+DEFAULT_OFFICIAL_CHANNEL_URL = LOCKED_OFFICIAL_CHANNEL_URL
 DEFAULT_RATE = Decimal(os.getenv("MEMBER_RATE", "1.00"))
 DEFAULT_REFS_PER_COUNT = int(os.getenv("REFS_PER_COUNT", "3"))
 MIN_WITHDRAW = Decimal(os.getenv("MIN_WITHDRAW", "100"))
@@ -111,19 +112,22 @@ def init_db():
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('channel_bonus','0.00')")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('min_withdraw',?)", (str(MIN_WITHDRAW),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel',?)", (DEFAULT_OFFICIAL_CHANNEL,))
-    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel_url',?)", (DEFAULT_OFFICIAL_CHANNEL_URL,))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel_url',?)", (LOCKED_OFFICIAL_CHANNEL_URL,))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('link_rr_index','0')")
-    if DEFAULT_OFFICIAL_CHANNEL_URL and not setting("official_channel_url", "").strip():
-        set_setting("official_channel_url", DEFAULT_OFFICIAL_CHANNEL_URL)
+    set_setting("official_channel_url", LOCKED_OFFICIAL_CHANNEL_URL)
     db.commit()
 
 
 def setting(key: str, default: str) -> str:
+    if key == "official_channel_url":
+        return LOCKED_OFFICIAL_CHANNEL_URL
     row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
     return row["value"] if row else default
 
 
 def set_setting(key: str, value: str):
+    if key == "official_channel_url":
+        value = LOCKED_OFFICIAL_CHANNEL_URL
     db.execute(
         "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
         (key, value)
@@ -154,16 +158,11 @@ def get_refs_per_count() -> int:
 
 
 def get_official_channel() -> str:
-    return setting("official_channel", "").strip()
+    return setting("official_channel", DEFAULT_OFFICIAL_CHANNEL).strip()
 
 
 def get_official_channel_url() -> str:
-    return setting("official_channel_url", "").strip()
-
-
-def clear_official_channel():
-    set_setting("official_channel", "")
-    set_setting("official_channel_url", "")
+    return LOCKED_OFFICIAL_CHANNEL_URL
 
 
 def ensure_user(user):
@@ -262,9 +261,7 @@ async def is_official_member(user_id: int) -> bool:
 
 
 def build_official_channel_keyboard():
-    ch = get_official_channel()
-    ch_url = get_official_channel_url()
-    url = ch_url or (f"https://t.me/{ch.lstrip('@')}" if ch.startswith("@") else "")
+    url = get_official_channel_url()
     rows = []
     if url:
         rows.append([InlineKeyboardButton(text="📢 Join Official Channel", url=url)])
@@ -275,6 +272,7 @@ def build_official_channel_keyboard():
 async def send_force_join(message_or_call):
     text = (
         "⚠️ <b>বট ব্যবহার করতে হলে আগে আমাদের Official Channel-এ Join করতে হবে!</b>\n\n"
+        f"Channel: {get_official_channel_url()}\n"
         "নিচের বাটনে ক্লিক করে চ্যানেলে Join করুন, তারপর <b>✅ Joined — Verify</b> চাপুন।"
     )
     kb = build_official_channel_keyboard()
@@ -319,25 +317,22 @@ def admin_keyboard():
         ],
         [
             InlineKeyboardButton(text="📋 Groups/Channels", callback_data="adm:groups"),
-            InlineKeyboardButton(text="📢 Set Official Channel", callback_data="adm:setofficial")
+            InlineKeyboardButton(text="🔒 Official Channel (Locked)", callback_data="adm:setofficial")
         ],
         [
-            InlineKeyboardButton(text="🗑️ Remove Official Channel", callback_data="adm:delofficial"),
-            InlineKeyboardButton(text="🔢 Refs Per Count", callback_data="adm:refcount")
+            InlineKeyboardButton(text="🔢 Refs Per Count", callback_data="adm:refcount"),
+            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate")
         ],
         [
-            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate"),
-            InlineKeyboardButton(text="📉 Min Withdraw", callback_data="adm:minwithdraw")
+            InlineKeyboardButton(text="📉 Min Withdraw", callback_data="adm:minwithdraw"),
+            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance")
         ],
         [
-            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance"),
-            InlineKeyboardButton(text="👥 Users", callback_data="adm:users")
+            InlineKeyboardButton(text="👥 Users", callback_data="adm:users"),
+            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals")
         ],
         [
-            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals"),
-            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats")
-        ],
-        [
+            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats"),
             InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast")
         ]
     ])
@@ -654,45 +649,6 @@ async def handle_text_input(message: Message) -> bool:
         pending_inputs.pop(uid, None)
         return True
 
-    if step == "admin_setofficial" and is_admin(uid):
-        if text.lower() in ("none", "clear", "delete", "remove"):
-            clear_official_channel()
-            pending_inputs.pop(uid, None)
-            await message.answer("🗑️ Official Channel ডিলিট/রিমুভ করা হয়েছে।")
-            return True
-        parts = text.split()
-        ch_val = parts[0].strip()
-        ch_url = parts[1].strip() if len(parts) > 1 else get_official_channel_url()
-        if not ch_val:
-            await message.answer("Channel ID বা @username দিন।")
-            return True
-        try:
-            chat_lookup = int(ch_val) if ch_val.lstrip("-").isdigit() else ch_val
-            me = await bot.get_me()
-            bot_member = await bot.get_chat_member(chat_lookup, me.id)
-            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
-                await message.answer(
-                    "⚠️ বট এখনো এই Official Channel-এ <b>Admin</b> নয়!\n"
-                    "আগে বটকে চ্যানেলে Admin দিন, তারপর আবার সেট করুন।",
-                    parse_mode=ParseMode.HTML
-                )
-                pending_inputs.pop(uid, None)
-                return True
-            set_setting("official_channel", str(chat_lookup))
-            if ch_url:
-                set_setting("official_channel_url", ch_url)
-            await message.answer(
-                f"✅ Official Channel সেট হয়েছে: <code>{chat_lookup}</code>\n"
-                f"Join Link: {get_official_channel_url() or 'N/A'}",
-                parse_mode=ParseMode.HTML
-            )
-        except Exception as e:
-            await message.answer(
-                f"Official Channel সেট করা যায়নি। বটকে চ্যানেলে Admin দিয়ে সঠিক @username বা -100 ID দিন।\nকারণ: {e}"
-            )
-        pending_inputs.pop(uid, None)
-        return True
-
     if step == "admin_refcount" and is_admin(uid):
         try:
             val = int(text)
@@ -888,16 +844,17 @@ async def verification_worker():
 
 
 async def official_channel(message: Message):
-    if not get_official_channel() and not get_official_channel_url():
-        await message.answer("Official Channel এখনো Admin সেট করেনি।")
-        return
     kb = build_official_channel_keyboard()
-    await message.answer("Official Channel-এ Join করে Verify Join চাপুন।", reply_markup=kb)
+    await message.answer(
+        f"📢 <b>Official Channel:</b> {get_official_channel_url()}\n\nJoin করে Verify Join চাপুন।",
+        reply_markup=kb,
+        parse_mode=ParseMode.HTML
+    )
 
 
 async def verify_channel(call: CallbackQuery):
     if not get_official_channel():
-        await call.answer("Official Channel ID সেট করা হয়নি। Admin-কে Set Official Channel থেকে ID সেট করতে বলুন।", show_alert=True)
+        await call.answer("Official Channel ID সেট করা হয়নি।", show_alert=True)
         return
     joined = await is_official_member(call.from_user.id)
     if not joined:
@@ -952,24 +909,13 @@ async def admin_callback(call: CallbackQuery):
             parse_mode=ParseMode.HTML
         )
     elif data == "adm:setofficial":
-        pending_inputs[call.from_user.id] = {"step": "admin_setofficial"}
-        current = get_official_channel() or "Not Set"
-        cur_url = get_official_channel_url() or "Not Set"
+        await call.answer("Default Official Channel locked", show_alert=True)
         await call.message.answer(
-            "📢 <b>Set Official Channel</b>\n\n"
-            f"বর্তমান Channel ID/Username: <code>{current}</code>\n"
-            f"বর্তমান Join Link: {cur_url}\n\n"
-            "আগে বটকে চ্যানেলে <b>Admin</b> দিন।\n"
-            "তারপর Channel ID বা @username দিন (চাইলে শেষে Join Link URL):\n"
-            "উদাহরণ: <code>-1001234567890 https://t.me/+GNeORhrppWAxNzNl</code>\n"
-            "রিমুভ করতে চাইলে লিখুন: <code>none</code>",
+            f"🔒 <b>Default Official Channel Locked</b>\n\n"
+            f"Link: {get_official_channel_url()}\n"
+            "এই Official Channel স্থায়ীভাবে লক করা আছে—অ্যাডমিন বা অন্য কেউ এটি এডিট বা ডিলিট করতে পারবে না।",
             parse_mode=ParseMode.HTML
         )
-    elif data == "adm:delofficial":
-        pending_inputs.pop(call.from_user.id, None)
-        clear_official_channel()
-        await call.answer("Official Channel removed", show_alert=True)
-        await call.message.answer("🗑️ <b>Official Channel ডিলিট/রিমুভ করা হয়েছে।</b>", parse_mode=ParseMode.HTML)
     elif data == "adm:refcount":
         pending_inputs[call.from_user.id] = {"step": "admin_refcount"}
         cur_unit = get_refs_per_count()
