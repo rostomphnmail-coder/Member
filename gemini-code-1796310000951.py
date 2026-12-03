@@ -1,0 +1,850 @@
+"""
+Telegram Referral & Earning Bot
+Python 3.10+ | aiogram 3 | SQLite
+"""
+
+import asyncio
+import logging
+import os
+import sqlite3
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ChatMemberStatus, ParseMode
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, ChatMemberUpdated
+)
+from aiogram.client.default import DefaultBotProperties
+
+BOT_TOKEN = "9234602710:AAFxqNzk-bzu_KUgU9DMbHlCu1N2V6yeepg"
+ADMIN_IDS = {1594704074, 5635425261}
+
+DB_PATH = os.getenv("DB_PATH", "bot.db")
+OFFICIAL_CHANNEL = os.getenv("OFFICIAL_CHANNEL", "@YourOfficialChannel").strip()
+OFFICIAL_CHANNEL_URL = os.getenv("OFFICIAL_CHANNEL_URL", "").strip()
+DEFAULT_RATE = Decimal(os.getenv("MEMBER_RATE", "1.00"))
+MIN_WITHDRAW = Decimal(os.getenv("MIN_WITHDRAW", "100"))
+PENDING_HOURS = int(os.getenv("PENDING_HOURS", "24"))
+CURRENCY = os.getenv("CURRENCY", "BDT").upper()
+CHECK_INTERVAL = 60
+
+if not BOT_TOKEN:
+    raise SystemExit("Set BOT_TOKEN before running the bot.")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("referral-bot")
+
+db = sqlite3.connect(DB_PATH, check_same_thread=False)
+db.row_factory = sqlite3.Row
+db.execute("PRAGMA foreign_keys = ON")
+
+bot: Bot
+pending_inputs: dict[int, dict] = {}
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def money(value) -> Decimal:
+    try:
+        return Decimal(str(value)).quantize(Decimal("0.01"))
+    except (InvalidOperation, ValueError):
+        return Decimal("0.00")
+
+
+def fmt(value: Decimal) -> str:
+    if CURRENCY == "BDT":
+        return f"৳{value:.2f}"
+    return f"{value:.2f} {CURRENCY}"
+
+
+def init_db():
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS users(
+      user_id INTEGER PRIMARY KEY, username TEXT, first_name TEXT,
+      balance TEXT NOT NULL DEFAULT '0.00', total_earned TEXT NOT NULL DEFAULT '0.00',
+      total_withdrawn TEXT NOT NULL DEFAULT '0.00', created_at TEXT NOT NULL,
+      blocked INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS groups(
+      chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL, invite_url TEXT,
+      active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS links(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+      chat_id INTEGER NOT NULL, invite_url TEXT NOT NULL, name TEXT NOT NULL,
+      created_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+      FOREIGN KEY(owner_id) REFERENCES users(user_id)
+    );
+    CREATE TABLE IF NOT EXISTS referrals(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, owner_id INTEGER NOT NULL,
+      member_id INTEGER NOT NULL UNIQUE, link_id INTEGER NOT NULL,
+      chat_id INTEGER NOT NULL, joined_at TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', credit TEXT NOT NULL DEFAULT '0.00',
+      credited_at TEXT,
+      FOREIGN KEY(owner_id) REFERENCES users(user_id),
+      FOREIGN KEY(link_id) REFERENCES links(id)
+    );
+    CREATE TABLE IF NOT EXISTS withdrawals(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+      amount TEXT NOT NULL, pay_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+      created_at TEXT NOT NULL, reviewed_at TEXT, admin_id INTEGER,
+      payment_reference TEXT, FOREIGN KEY(user_id) REFERENCES users(user_id)
+    );
+    CREATE TABLE IF NOT EXISTS transactions(
+      id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+      amount TEXT NOT NULL, kind TEXT NOT NULL, note TEXT, created_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    """)
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('member_rate',?)", (str(DEFAULT_RATE),))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('channel_bonus','0.00')")
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('min_withdraw',?)", (str(MIN_WITHDRAW),))
+    db.commit()
+
+
+def setting(key: str, default: str) -> str:
+    row = db.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_setting(key: str, value: str):
+    db.execute(
+        "INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value)
+    )
+    db.commit()
+
+
+def ensure_user(user):
+    db.execute(
+        """INSERT INTO users(user_id,username,first_name,created_at)
+           VALUES(?,?,?,?)
+           ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, first_name=excluded.first_name""",
+        (user.id, user.username or "", user.first_name or "", now_iso())
+    )
+    db.commit()
+
+
+def is_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def user_balance(user_id: int) -> Decimal:
+    row = db.execute("SELECT balance FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return money(row["balance"]) if row else Decimal("0.00")
+
+
+def adjust_balance(user_id: int, amount: Decimal, kind: str, note: str):
+    row = db.execute("SELECT balance,total_earned FROM users WHERE user_id=?", (user_id,)).fetchone()
+    if not row:
+        raise ValueError("User not found")
+    new_balance = money(row["balance"]) + amount
+    if new_balance < 0:
+        raise ValueError("Insufficient balance")
+    earned = money(row["total_earned"])
+    if amount > 0 and kind in ("referral", "channel_bonus", "admin_add"):
+        earned += amount
+    db.execute(
+        "UPDATE users SET balance=?,total_earned=? WHERE user_id=?",
+        (str(new_balance), str(earned), user_id)
+    )
+    db.execute(
+        "INSERT INTO transactions(user_id,amount,kind,note,created_at) VALUES(?,?,?,?,?)",
+        (user_id, str(amount), kind, note, now_iso())
+    )
+    db.commit()
+
+
+async def is_official_member(user_id: int) -> bool:
+    if not OFFICIAL_CHANNEL:
+        return True
+    try:
+        member = await bot.get_chat_member(OFFICIAL_CHANNEL, user_id)
+        return member.status in (
+            ChatMemberStatus.MEMBER,
+            ChatMemberStatus.ADMINISTRATOR,
+            ChatMemberStatus.CREATOR,
+            ChatMemberStatus.RESTRICTED,
+        )
+    except Exception:
+        log.exception("Failed to check official channel membership for %s", user_id)
+        return False
+
+
+async def send_force_join(message_or_call):
+    url = OFFICIAL_CHANNEL_URL or (
+        f"https://t.me/{OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "https://t.me/"
+    )
+    rows = []
+    if OFFICIAL_CHANNEL_URL or OFFICIAL_CHANNEL.startswith("@"):
+        rows.append([InlineKeyboardButton(text="📢 Join Official Channel", url=url)])
+    rows.append([InlineKeyboardButton(text="✅ Joined — Verify", callback_data="channel:verify")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    text = (
+        "⚠️ <b>বট ব্যবহার করতে হলে আগে আমাদের Official Channel-এ Join করতে হবে!</b>\n\n"
+        "নিচের বাটনে ক্লিক করে চ্যানেলে Join করুন, তারপর <b>✅ Joined — Verify</b> চাপুন।"
+    )
+    if isinstance(message_or_call, CallbackQuery):
+        if message_or_call.message:
+            await message_or_call.message.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+    else:
+        await message_or_call.answer(text, reply_markup=kb, parse_mode=ParseMode.HTML)
+
+
+def user_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="➕ Create Link"), KeyboardButton(text="🔗 My Link List")],
+            [KeyboardButton(text="🗑️ Delete Link"), KeyboardButton(text="💸 Withdraw")],
+            [KeyboardButton(text="👤 My Account"), KeyboardButton(text="🔄 Refresh")],
+            [KeyboardButton(text="📢 Official Channel")]
+        ],
+        resize_keyboard=True
+    )
+
+
+def admin_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="➕ Add Group", callback_data="adm:addgroup"),
+            InlineKeyboardButton(text="➕ Add Channel", callback_data="adm:addchannel")
+        ],
+        [
+            InlineKeyboardButton(text="📋 Groups/Channels", callback_data="adm:groups"),
+            InlineKeyboardButton(text="👥 Users", callback_data="adm:users")
+        ],
+        [
+            InlineKeyboardButton(text="💰 Balance", callback_data="adm:balance"),
+            InlineKeyboardButton(text="💵 Set Rate", callback_data="adm:rate")
+        ],
+        [
+            InlineKeyboardButton(text="💸 Withdrawals", callback_data="adm:withdrawals"),
+            InlineKeyboardButton(text="📊 Statistics", callback_data="adm:stats")
+        ],
+        [
+            InlineKeyboardButton(text="📢 Broadcast", callback_data="adm:broadcast")
+        ]
+    ])
+
+
+async def send_dashboard(message: Message):
+    uid = message.from_user.id
+    rate = money(setting("member_rate", str(DEFAULT_RATE)))
+    counted = db.execute(
+        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='credited'", (uid,)
+    ).fetchone()["n"]
+    pending = db.execute(
+        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
+    ).fetchone()["n"]
+    payable = money(pending) * rate
+    text = (
+        "👤 <b>My Dashboard</b>\n\n"
+        f"✅ Counted Members: <b>{counted}</b>\n"
+        f"⏳ Pending 24H: <b>{pending}</b>\n"
+        f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
+        f"💰 Pending Earning: <b>{fmt(payable)}</b>\n"
+        "━━━━━━━━━━━━━━\n"
+        f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
+        f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
+    )
+    await message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
+
+
+async def create_link(message: Message):
+    uid = message.from_user.id
+    rows = db.execute("SELECT * FROM groups WHERE active=1 ORDER BY chat_id").fetchall()
+    if not rows:
+        await message.answer("এখনো কোনো Active Group/Channel যুক্ত করা হয়নি। Admin-কে Group/Channel যোগ করতে বলুন।")
+        return
+
+    created_items = []
+    failed_items = []
+    ts = int(datetime.now(timezone.utc).timestamp())
+
+    for idx, target in enumerate(rows):
+        try:
+            invite = await bot.create_chat_invite_link(
+                chat_id=target["chat_id"],
+                name=f"ref-{uid}-{ts}-{idx}",
+                creates_join_request=False
+            )
+            link_name = f"{target['title']} #{datetime.now().strftime('%d%m%H%M%S')}"
+            db.execute(
+                "INSERT INTO links(owner_id,chat_id,invite_url,name,created_at) VALUES(?,?,?,?,?)",
+                (uid, target["chat_id"], invite.invite_link, link_name, now_iso())
+            )
+            created_items.append((target["title"], invite.invite_link))
+        except Exception as e:
+            log.exception("Invite link creation failed for chat %s", target["chat_id"])
+            failed_items.append(f"{target['title']}: {e}")
+
+    db.commit()
+
+    if not created_items:
+        err_text = "\n".join(failed_items)
+        await message.answer(
+            f"কোনো Channel/Group-এর লিংক তৈরি করা যায়নি। বটকে Admin ও Invite Link permission দিন।\n\n{err_text}"
+        )
+        return
+
+    lines = ["✅ <b>তোমার সব Active Channel/Group-এর Invite Link তৈরি হয়েছে</b>\n"]
+    for title, url in created_items:
+        lines.append(f"📌 <b>{title}</b>\n<code>{url}</code>")
+
+    lines.append(
+        f"\nএই লিংকগুলো দিয়ে কেউ Join করলে {PENDING_HOURS} ঘণ্টা যাচাইয়ের পর Referral Credit যুক্ত হবে।"
+    )
+
+    if failed_items:
+        lines.append("\n⚠️ <b>কিছু জায়গায় লিংক তৈরি হয়নি:</b>\n" + "\n".join(failed_items))
+
+    await message.answer("\n\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def show_links(message: Message):
+    rows = db.execute(
+        "SELECT * FROM links WHERE owner_id=? ORDER BY id DESC", (message.from_user.id,)
+    ).fetchall()
+    if not rows:
+        await message.answer("তোমার কোনো Link তৈরি করা হয়নি।")
+        return
+    lines = ["🔗 <b>MY LINK LIST</b>\n"]
+    for r in rows:
+        joined = db.execute("SELECT COUNT(*) n FROM referrals WHERE link_id=?", (r["id"],)).fetchone()["n"]
+        status = "Active" if r["active"] else "Deleted"
+        lines.append(
+            f"<b>{r['id']}.</b> {r['name']} | Join: {joined} | {status}\n<code>{r['invite_url']}</code>"
+        )
+    await message.answer("\n\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def delete_link_prompt(message: Message):
+    rows = db.execute(
+        "SELECT id,name,active FROM links WHERE owner_id=? AND active=1 ORDER BY id",
+        (message.from_user.id,)
+    ).fetchall()
+    if not rows:
+        await message.answer("Delete করার মতো Active Link নেই।")
+        return
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{r['id']}. {r['name']}", callback_data=f"del:{r['id']}")]
+        for r in rows
+    ])
+    await message.answer("যে Link Delete করতে চাও, সেটি নির্বাচন করো:", reply_markup=kb)
+
+
+async def account(message: Message):
+    uid = message.from_user.id
+    u = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+    counted = db.execute(
+        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='credited'", (uid,)
+    ).fetchone()["n"]
+    pending = db.execute(
+        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
+    ).fetchone()["n"]
+    links = db.execute("SELECT COUNT(*) n FROM links WHERE owner_id=?", (uid,)).fetchone()["n"]
+    text = (
+        "👤 <b>MY ACCOUNT</b>\n\n"
+        f"User ID: <code>{uid}</code>\nUsername: @{u['username'] or 'N/A'}\n\n"
+        f"✅ Counted Members: {counted}\n⏳ Pending Members: {pending}\n"
+        f"💰 Total Earned: {fmt(money(u['total_earned']))}\n"
+        f"🏦 Available Balance: {fmt(user_balance(uid))}\n"
+        f"💸 Total Withdrawn: {fmt(money(u['total_withdrawn']))}\n"
+        f"🔗 Total Created Links: {links}\n"
+        f"📅 Joined: {u['created_at'][:10]}"
+    )
+    await message.answer(text, parse_mode=ParseMode.HTML)
+
+
+async def withdraw_start(message: Message):
+    amount_min = money(setting("min_withdraw", str(MIN_WITHDRAW)))
+    await message.answer(
+        f"💸 <b>BINANCE PAY WITHDRAW</b>\nAvailable: {fmt(user_balance(message.from_user.id))}\n"
+        f"Minimum: {fmt(amount_min)}\n\nপ্রথমে কত {CURRENCY} Withdraw করতে চাও লিখো:",
+        parse_mode=ParseMode.HTML
+    )
+    pending_inputs[message.from_user.id] = {"step": "withdraw_amount"}
+
+
+async def handle_text_input(message: Message) -> bool:
+    uid = message.from_user.id
+    state = pending_inputs.get(uid)
+    if not state:
+        return False
+    text = (message.text or "").strip()
+    step = state["step"]
+
+    if step == "withdraw_amount":
+        amount = money(text)
+        min_amt = money(setting("min_withdraw", str(MIN_WITHDRAW)))
+        if amount <= 0 or amount > user_balance(uid) or amount < min_amt:
+            await message.answer("Amount সঠিক নয়, Minimum ও Available Balance পরীক্ষা করে আবার লিখুন।")
+            return True
+        state.update(step="withdraw_payid", amount=str(amount))
+        await message.answer("তোমার Binance Pay ID/Account লিখো:")
+        return True
+
+    if step == "withdraw_payid":
+        if len(text) < 3 or len(text) > 100:
+            await message.answer("Binance Pay ID সঠিকভাবে লিখুন।")
+            return True
+        amount = money(state["amount"])
+        if user_balance(uid) < amount:
+            pending_inputs.pop(uid, None)
+            await message.answer("পর্যাপ্ত Balance নেই।")
+            return True
+        adjust_balance(uid, -amount, "withdraw_reserve", "Withdrawal request reserve")
+        cur = db.execute(
+            "INSERT INTO withdrawals(user_id,amount,pay_id,created_at) VALUES(?,?,?,?)",
+            (uid, str(amount), text, now_iso())
+        )
+        db.commit()
+        wid = cur.lastrowid
+        pending_inputs.pop(uid, None)
+        await message.answer(f"✅ Withdraw Request #{wid} জমা হয়েছে। Admin Payment যাচাই করবে।")
+        for aid in ADMIN_IDS:
+            try:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text="✅ Mark Paid", callback_data=f"wd:paid:{wid}"),
+                    InlineKeyboardButton(text="❌ Reject", callback_data=f"wd:reject:{wid}")
+                ]])
+                await bot.send_message(
+                    aid,
+                    f"💸 Withdraw #{wid}\nUser: {uid}\nAmount: {fmt(amount)}\nBinance Pay ID: {text}",
+                    reply_markup=kb
+                )
+            except Exception:
+                log.exception("Could not notify admin")
+        return True
+
+    if step == "admin_addgroup" and is_admin(uid):
+        try:
+            parts = text.split(maxsplit=1)
+            chat_id = int(parts[0])
+            title = parts[1].strip() if len(parts) > 1 else str(chat_id)
+            me = await bot.get_me()
+            bot_member = await bot.get_chat_member(chat_id, me.id)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                await message.answer(
+                    "⚠️ বট এখনো এই Group-এ <b>Admin</b> নয়!\n"
+                    "আগে বটকে Group-এ Admin দিন, তারপর আবার চেষ্টা করুন।",
+                    parse_mode=ParseMode.HTML
+                )
+                pending_inputs.pop(uid, None)
+                return True
+            db.execute(
+                """INSERT INTO groups(chat_id,title,created_at) VALUES(?,?,?)
+                   ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,active=1""",
+                (chat_id, title, now_iso())
+            )
+            db.commit()
+            await message.answer(f"✅ Group যুক্ত হয়েছে: <b>{title}</b>", parse_mode=ParseMode.HTML)
+        except Exception:
+            await message.answer("ফরম্যাট: -1001234567890 Group Name")
+        pending_inputs.pop(uid, None)
+        return True
+
+    if step == "admin_addchannel" and is_admin(uid):
+        try:
+            parts = text.split(maxsplit=1)
+            chat_id = int(parts[0])
+            title = parts[1].strip() if len(parts) > 1 else str(chat_id)
+            me = await bot.get_me()
+            bot_member = await bot.get_chat_member(chat_id, me.id)
+            if bot_member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.CREATOR):
+                await message.answer(
+                    "⚠️ বট এখনো এই Channel-এ <b>Admin</b> নয়!\n"
+                    "আগে বটকে Channel-এ Admin (Invite Link permission সহ) দিন, তারপর আবার চেষ্টা করুন।",
+                    parse_mode=ParseMode.HTML
+                )
+                pending_inputs.pop(uid, None)
+                return True
+            db.execute(
+                """INSERT INTO groups(chat_id,title,created_at) VALUES(?,?,?)
+                   ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,active=1""",
+                (chat_id, title, now_iso())
+            )
+            db.commit()
+            await message.answer(
+                f"✅ Channel যুক্ত হয়েছে: <b>{title}</b> (<code>{chat_id}</code>)",
+                parse_mode=ParseMode.HTML
+            )
+        except Exception as e:
+            await message.answer(f"ফরম্যাট: -1001234567890 Channel Name\nকারণ: {e}")
+        pending_inputs.pop(uid, None)
+        return True
+
+    if step == "admin_rate" and is_admin(uid):
+        val = money(text)
+        if val < 0:
+            await message.answer("Rate শূন্য বা তার বেশি হতে হবে।")
+        else:
+            set_setting("member_rate", str(val))
+            await message.answer(f"✅ Member Rate এখন {fmt(val)}")
+        pending_inputs.pop(uid, None)
+        return True
+
+    if step == "admin_balance" and is_admin(uid):
+        try:
+            parts = text.split(maxsplit=2)
+            target_id, amount = int(parts[0]), money(parts[1])
+            note = parts[2] if len(parts) > 2 else "Admin adjustment"
+            if not db.execute("SELECT 1 FROM users WHERE user_id=?", (target_id,)).fetchone():
+                raise ValueError("User not found")
+            adjust_balance(target_id, amount, "admin_add" if amount >= 0 else "admin_deduct", note)
+            await message.answer(f"✅ User {target_id} balance updated.")
+        except Exception:
+            await message.answer("ফরম্যাট: USER_ID AMOUNT NOTE\nউদাহরণ: 123456 50 bonus")
+        pending_inputs.pop(uid, None)
+        return True
+
+    if step == "admin_broadcast" and is_admin(uid):
+        users = db.execute("SELECT user_id FROM users WHERE blocked=0").fetchall()
+        sent = 0
+        for u in users:
+            try:
+                await bot.send_message(u["user_id"], text)
+                sent += 1
+                await asyncio.sleep(0.04)
+            except Exception:
+                pass
+        pending_inputs.pop(uid, None)
+        await message.answer(f"Broadcast শেষ। পাঠানো হয়েছে: {sent}")
+        return True
+
+    return False
+
+
+async def process_join(event: ChatMemberUpdated):
+    if event.new_chat_member.status not in (
+        ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.RESTRICTED
+    ):
+        return
+    old = event.old_chat_member.status
+    if old in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.RESTRICTED):
+        return
+    invite = event.invite_link
+    if not invite:
+        return
+    link = db.execute(
+        "SELECT * FROM links WHERE invite_url=? AND active=1", (invite.invite_link,)
+    ).fetchone()
+    if not link:
+        return
+    member_id = event.new_chat_member.user.id
+    owner_id = link["owner_id"]
+    if member_id == owner_id:
+        return
+    ensure_user(event.new_chat_member.user)
+    try:
+        db.execute(
+            """INSERT OR IGNORE INTO referrals(owner_id,member_id,link_id,chat_id,joined_at,status)
+               VALUES(?,?,?,?,?,'pending')""",
+            (owner_id, member_id, link["id"], event.chat.id, now_iso())
+        )
+        db.commit()
+    except Exception:
+        log.exception("Referral tracking failed")
+
+
+async def verification_worker():
+    while True:
+        try:
+            cutoff = (datetime.now(timezone.utc) - timedelta(hours=PENDING_HOURS)).isoformat()
+            rows = db.execute(
+                "SELECT * FROM referrals WHERE status='pending' AND joined_at<=?", (cutoff,)
+            ).fetchall()
+            for r in rows:
+                try:
+                    member = await bot.get_chat_member(r["chat_id"], r["member_id"])
+                    valid = member.status in (
+                        ChatMemberStatus.MEMBER,
+                        ChatMemberStatus.ADMINISTRATOR,
+                        ChatMemberStatus.CREATOR,
+                        ChatMemberStatus.RESTRICTED
+                    )
+                except Exception:
+                    valid = False
+                if valid:
+                    rate = money(setting("member_rate", str(DEFAULT_RATE)))
+                    cur = db.execute(
+                        "UPDATE referrals SET status='credited',credit=?,credited_at=? WHERE id=? AND status='pending'",
+                        (str(rate), now_iso(), r["id"])
+                    )
+                    if cur.rowcount:
+                        adjust_balance(r["owner_id"], rate, "referral", f"Referral member {r['member_id']}")
+                        try:
+                            await bot.send_message(r["owner_id"], f"✅ Referral verified! +{fmt(rate)}")
+                        except Exception:
+                            pass
+                else:
+                    db.execute("UPDATE referrals SET status='invalid' WHERE id=? AND status='pending'", (r["id"],))
+                    db.commit()
+        except Exception:
+            log.exception("Verification worker error")
+        await asyncio.sleep(CHECK_INTERVAL)
+
+
+async def official_channel(message: Message):
+    if not OFFICIAL_CHANNEL:
+        await message.answer("Official Channel এখনো Admin সেট করেনি।")
+        return
+    url = OFFICIAL_CHANNEL_URL or (
+        f"https://t.me/{OFFICIAL_CHANNEL.lstrip('@')}" if OFFICIAL_CHANNEL.startswith("@") else "https://t.me/"
+    )
+    rows = []
+    if OFFICIAL_CHANNEL_URL or OFFICIAL_CHANNEL.startswith("@"):
+        rows.append([InlineKeyboardButton(text="📢 Join Channel", url=url)])
+    rows.append([InlineKeyboardButton(text="✅ Verify Join", callback_data="channel:verify")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    await message.answer("Official Channel-এ Join করে Verify Join চাপুন।", reply_markup=kb)
+
+
+async def verify_channel(call: CallbackQuery):
+    if not OFFICIAL_CHANNEL:
+        await call.answer("Channel সেট করা হয়নি।", show_alert=True)
+        return
+    joined = await is_official_member(call.from_user.id)
+    if not joined:
+        await call.answer("❌ আগে Official Channel Join করুন।", show_alert=True)
+        return
+    ensure_user(call.from_user)
+    bonus = money(setting("channel_bonus", "0.00"))
+    already = db.execute(
+        "SELECT 1 FROM transactions WHERE user_id=? AND kind='channel_bonus'", (call.from_user.id,)
+    ).fetchone()
+    bonus_msg = ""
+    if not already and bonus > 0:
+        adjust_balance(call.from_user.id, bonus, "channel_bonus", "Official channel join bonus")
+        bonus_msg = f"\n🎁 Join Bonus: <b>{fmt(bonus)}</b>"
+    await call.answer("✅ Membership verified!", show_alert=True)
+    if call.message:
+        await call.message.answer(
+            f"✅ <b>Channel membership verified.</b>{bonus_msg}",
+            parse_mode=ParseMode.HTML
+        )
+        await send_dashboard(call.message)
+
+
+async def admin_panel(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    await message.answer("⚙️ <b>ADMIN CONTROL PANEL</b>", reply_markup=admin_keyboard(), parse_mode=ParseMode.HTML)
+
+
+async def admin_callback(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Access denied", show_alert=True)
+        return
+    data = call.data
+    if data == "adm:addgroup":
+        pending_inputs[call.from_user.id] = {"step": "admin_addgroup"}
+        await call.message.answer(
+            "👥 <b>Add Group</b>\n\n"
+            "আগে বটকে Group-এ <b>Admin</b> দিন।\n"
+            "তারপর Group Chat ID এবং নাম দিন:\n"
+            "উদাহরণ: <code>-1001234567890 Group A</code>",
+            parse_mode=ParseMode.HTML
+        )
+    elif data == "adm:addchannel":
+        pending_inputs[call.from_user.id] = {"step": "admin_addchannel"}
+        await call.message.answer(
+            "📢 <b>Add Channel</b>\n\n"
+            "আগে অবশ্যই বটকে Channel-এ <b>Admin</b> (Invite Link permission সহ) দিন।\n"
+            "তারপর Channel Chat ID এবং নাম দিন:\n"
+            "উদাহরণ: <code>-1001234567890 My Channel</code>",
+            parse_mode=ParseMode.HTML
+        )
+    elif data == "adm:groups":
+        rows = db.execute("SELECT * FROM groups ORDER BY created_at DESC").fetchall()
+        if not rows:
+            await call.message.answer("কোনো Group/Channel নেই।")
+        else:
+            for r in rows:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(
+                        text="Deactivate" if r["active"] else "Activate",
+                        callback_data=f"grp:toggle:{r['chat_id']}"
+                    )
+                ]])
+                await call.message.answer(
+                    f"{r['title']} ({r['chat_id']}) — {'Active' if r['active'] else 'Inactive'}",
+                    reply_markup=kb
+                )
+    elif data == "adm:rate":
+        pending_inputs[call.from_user.id] = {"step": "admin_rate"}
+        await call.message.answer("নতুন Member Rate লিখুন:")
+    elif data == "adm:balance":
+        pending_inputs[call.from_user.id] = {"step": "admin_balance"}
+        await call.message.answer("ফরম্যাট: USER_ID AMOUNT NOTE\nPositive = Add, Negative = Deduct")
+    elif data == "adm:withdrawals":
+        rows = db.execute("SELECT * FROM withdrawals WHERE status='pending' ORDER BY id").fetchall()
+        if not rows:
+            await call.message.answer("Pending Withdraw নেই।")
+        for r in rows:
+            kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="✅ Mark Paid", callback_data=f"wd:paid:{r['id']}"),
+                InlineKeyboardButton(text="❌ Reject", callback_data=f"wd:reject:{r['id']}")
+            ]])
+            await call.message.answer(
+                f"Request #{r['id']} | User {r['user_id']} | {fmt(money(r['amount']))}\nPay ID: {r['pay_id']}",
+                reply_markup=kb
+            )
+    elif data == "adm:users":
+        rows = db.execute("SELECT user_id,username,balance FROM users ORDER BY created_at DESC LIMIT 30").fetchall()
+        await call.message.answer(
+            "👥 Recent Users\n" + "\n".join(
+                f"{r['user_id']} @{r['username']} — {fmt(money(r['balance']))}" for r in rows
+            )
+        )
+    elif data == "adm:stats":
+        users = db.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
+        links = db.execute("SELECT COUNT(*) n FROM links WHERE active=1").fetchone()["n"]
+        refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status='credited'").fetchone()["n"]
+        wds = db.execute("SELECT COUNT(*) n FROM withdrawals WHERE status='pending'").fetchone()["n"]
+        await call.message.answer(
+            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nCredited Members: {refs}\nPending Withdrawals: {wds}"
+        )
+    elif data == "adm:broadcast":
+        pending_inputs[call.from_user.id] = {"step": "admin_broadcast"}
+        await call.message.answer("Broadcast message লিখুন:")
+    await call.answer()
+
+
+async def group_toggle(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Access denied", show_alert=True)
+        return
+    chat_id = int(call.data.split(":")[2])
+    db.execute("UPDATE groups SET active=CASE active WHEN 1 THEN 0 ELSE 1 END WHERE chat_id=?", (chat_id,))
+    db.commit()
+    await call.answer("Group status updated")
+
+
+async def delete_link_callback(call: CallbackQuery):
+    if not is_admin(call.from_user.id) and not await is_official_member(call.from_user.id):
+        await call.answer("আগে Official Channel-এ Join করুন!", show_alert=True)
+        await send_force_join(call)
+        return
+    link_id = int(call.data.split(":")[1])
+    cur = db.execute(
+        "UPDATE links SET active=0 WHERE id=? AND owner_id=? AND active=1",
+        (link_id, call.from_user.id)
+    )
+    if cur.rowcount:
+        db.commit()
+        try:
+            row = db.execute("SELECT invite_url, chat_id FROM links WHERE id=?", (link_id,)).fetchone()
+            await bot.revoke_chat_invite_link(row["chat_id"], row["invite_url"])
+        except Exception:
+            log.exception("Invite link revocation failed")
+        await call.answer("Link deleted", show_alert=True)
+        await call.message.edit_text("✅ Link Delete করা হয়েছে।")
+    else:
+        await call.answer("Link পাওয়া যায়নি।", show_alert=True)
+
+
+async def withdrawal_action(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        await call.answer("Access denied", show_alert=True)
+        return
+    _, action, wid_s = call.data.split(":")
+    wid = int(wid_s)
+    row = db.execute("SELECT * FROM withdrawals WHERE id=? AND status='pending'", (wid,)).fetchone()
+    if not row:
+        await call.answer("Request already processed.", show_alert=True)
+        return
+    if action == "paid":
+        db.execute(
+            "UPDATE withdrawals SET status='paid',reviewed_at=?,admin_id=? WHERE id=?",
+            (now_iso(), call.from_user.id, wid)
+        )
+        u = db.execute("SELECT total_withdrawn FROM users WHERE user_id=?", (row["user_id"],)).fetchone()
+        db.execute(
+            "UPDATE users SET total_withdrawn=? WHERE user_id=?",
+            (str(money(u["total_withdrawn"]) + money(row["amount"])), row["user_id"])
+        )
+        db.execute(
+            "INSERT INTO transactions(user_id,amount,kind,note,created_at) VALUES(?,?,?,?,?)",
+            (row["user_id"], "0.00", "withdraw_paid", f"Withdrawal #{wid} paid", now_iso())
+        )
+        db.commit()
+        await bot.send_message(row["user_id"], f"✅ Withdraw #{wid} Paid হয়েছে: {fmt(money(row['amount']))}")
+        await call.message.edit_text(f"✅ Request #{wid} marked PAID by admin {call.from_user.id}.")
+    elif action == "reject":
+        db.execute(
+            "UPDATE withdrawals SET status='rejected',reviewed_at=?,admin_id=? WHERE id=?",
+            (now_iso(), call.from_user.id, wid)
+        )
+        adjust_balance(row["user_id"], money(row["amount"]), "withdraw_refund", f"Rejected withdrawal #{wid}")
+        db.commit()
+        await bot.send_message(row["user_id"], f"❌ Withdraw #{wid} Rejected. টাকা Balance-এ ফেরত দেওয়া হয়েছে।")
+        await call.message.edit_text(f"❌ Request #{wid} rejected; reserved balance refunded.")
+    await call.answer()
+
+
+async def start(message: Message):
+    if not is_admin(message.from_user.id) and not await is_official_member(message.from_user.id):
+        await send_force_join(message)
+        return
+    ensure_user(message.from_user)
+    await send_dashboard(message)
+
+
+async def text_router(message: Message):
+    if not message.text:
+        return
+    if not is_admin(message.from_user.id) and not await is_official_member(message.from_user.id):
+        await send_force_join(message)
+        return
+    if await handle_text_input(message):
+        return
+    text = message.text.strip()
+    if text == "➕ Create Link":
+        await create_link(message)
+    elif text == "🔗 My Link List":
+        await show_links(message)
+    elif text == "🗑️ Delete Link":
+        await delete_link_prompt(message)
+    elif text == "💸 Withdraw":
+        await withdraw_start(message)
+    elif text == "👤 My Account":
+        await account(message)
+    elif text == "🔄 Refresh":
+        await send_dashboard(message)
+    elif text == "📢 Official Channel":
+        await official_channel(message)
+    elif text == "/admin" and is_admin(message.from_user.id):
+        await admin_panel(message)
+
+
+async def main():
+    global bot
+    init_db()
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.message.register(start, CommandStart())
+    dp.message.register(admin_panel, Command("admin"))
+    dp.message.register(text_router, F.text)
+    dp.callback_query.register(verify_channel, F.data == "channel:verify")
+    dp.callback_query.register(admin_callback, F.data.startswith("adm:"))
+    dp.callback_query.register(group_toggle, F.data.startswith("grp:toggle:"))
+    dp.callback_query.register(delete_link_callback, F.data.startswith("del:"))
+    dp.callback_query.register(withdrawal_action, F.data.startswith("wd:"))
+    dp.chat_member.register(process_join)
+    asyncio.create_task(verification_worker())
+    log.info("Bot is running")
+    await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```[cite: 1]
+
+> **পরামর্শ:** আপনার বট টোকেনটি ইতিমধ্যে চ্যাটে যুক্ত থাকায় নিরাপত্তার স্বার্থে কাজ হয়ে গেলে BotFather থেকে টোকেনটি Revoke করে নতুন টোকেন নেওয়া ভালো। `OFFICIAL_CHANNEL` (`@YourOfficialChannel`)-এ আপনার আসল চ্যানেলের ইউজারনেম বা `-100...` আইডি বসিয়ে নেবেন।
