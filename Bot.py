@@ -370,9 +370,7 @@ def broadcast_mode_keyboard():
 async def send_dashboard(message: Message):
     uid = message.from_user.id
     rate = money(setting("member_rate", str(DEFAULT_RATE)))
-    unit = get_refs_per_count()
-    total_refs = owner_total_refs(uid)
-    counted = total_refs // unit
+    counted = owner_counted_units(uid)
     pending = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
     ).fetchone()["n"]
@@ -381,7 +379,7 @@ async def send_dashboard(message: Message):
     withdrawn_total = user_total_withdrawn(uid)
     text = (
         "👤 <b>My Dashboard</b>\n\n"
-        f"✅ Counted Members: <b>{counted}</b> (Total Added: {total_refs} | {unit} Refs = 1 Count)\n"
+        f"✅ Counted Members: <b>{counted}</b>\n"
         f"⏳ Pending 24H: <b>{pending}</b>\n"
         f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
         f"⏳ Withdraw Pending: <b>{fmt(pending_wd)}</b>\n"
@@ -542,7 +540,7 @@ async def show_links(message: Message):
         counted = joined // unit
         status = "Active" if r["active"] else "Deleted"
         lines.append(
-            f"<b>{r['id']}.</b> {r['name']} | Added: {joined} | Count: {counted} | {status}\n<code>{r['invite_url']}</code>"
+            f"<b>{r['id']}.</b> {r['name']} | Count: {counted} | {status}\n<code>{r['invite_url']}</code>"
         )
     await message.answer("\n\n".join(lines), parse_mode=ParseMode.HTML)
 
@@ -565,7 +563,6 @@ async def delete_link_prompt(message: Message):
 async def account(message: Message):
     uid = message.from_user.id
     u = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
-    total_refs = owner_total_refs(uid)
     counted = owner_counted_units(uid)
     pending = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
@@ -575,7 +572,7 @@ async def account(message: Message):
     text = (
         "👤 <b>MY ACCOUNT</b>\n\n"
         f"User ID: <code>{uid}</code>\nUsername: @{u['username'] or 'N/A'}\n\n"
-        f"✅ Counted Members: {counted} (Added: {total_refs})\n⏳ Pending Members: {pending}\n"
+        f"✅ Counted Members: {counted}\n⏳ Pending Members: {pending}\n"
         f"💰 Total Earned: {fmt(money(u['total_earned']))}\n"
         f"🏦 Available Balance: {fmt(user_balance(uid))}\n"
         f"⏳ Withdraw Pending: {fmt(pending_wd)}\n"
@@ -836,25 +833,12 @@ async def process_join(event: ChatMemberUpdated):
         return
     ensure_user(event.new_chat_member.user)
     try:
-        cur = db.execute(
+        db.execute(
             """INSERT OR IGNORE INTO referrals(owner_id,member_id,link_id,chat_id,joined_at,status)
                VALUES(?,?,?,?,?,'pending')""",
             (owner_id, member_id, link["id"], event.chat.id, now_iso())
         )
         db.commit()
-        if cur.rowcount:
-            unit = get_refs_per_count()
-            total_refs = owner_total_refs(owner_id)
-            counted = total_refs // unit
-            if total_refs % unit == 0:
-                try:
-                    await bot.send_message(
-                        owner_id,
-                        f"✅ {unit} জন অ্যাড/জয়েন হয়েছে — আপনার <b>1</b> Count (মোট Count: <b>{counted}</b>) যুক্ত হয়েছে!",
-                        parse_mode=ParseMode.HTML
-                    )
-                except Exception:
-                    pass
     except Exception:
         log.exception("Referral tracking failed")
 
@@ -1073,11 +1057,13 @@ async def admin_callback(call: CallbackQuery):
     elif data == "adm:stats":
         users = db.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
         links = db.execute("SELECT COUNT(*) n FROM links WHERE active=1").fetchone()["n"]
-        refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status='credited'").fetchone()["n"]
+        total_refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status!='invalid'").fetchone()["n"]
+        unit = get_refs_per_count()
+        counted_units = total_refs // unit
         wds = db.execute("SELECT COUNT(*) n FROM withdrawals WHERE status='pending'").fetchone()["n"]
         min_w = money(setting("min_withdraw", str(MIN_WITHDRAW)))
         await call.message.answer(
-            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nCredited Members: {refs}\nPending Withdrawals: {wds}\nMin Withdraw: {fmt(min_w)}"
+            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nTotal Referrals: {total_refs}\nCounted Units ({unit}=1): {counted_units}\nPending Withdrawals: {wds}\nMin Withdraw: {fmt(min_w)}"
         )
     elif data == "adm:broadcast":
         await call.message.answer(
