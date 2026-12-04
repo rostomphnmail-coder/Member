@@ -27,7 +27,7 @@ LOCKED_OFFICIAL_CHANNEL_URL = "https://t.me/+ZS2tJdtjyMEyMTI1"
 DEFAULT_OFFICIAL_CHANNEL = os.getenv("OFFICIAL_CHANNEL", "").strip()
 DEFAULT_OFFICIAL_CHANNEL_URL = LOCKED_OFFICIAL_CHANNEL_URL
 DEFAULT_RATE = Decimal(os.getenv("MEMBER_RATE", "1.00"))
-DEFAULT_REFS_PER_COUNT = int(os.getenv("REFS_PER_COUNT", "3"))
+DEFAULT_REFS_PER_COUNT = 3
 MIN_WITHDRAW = Decimal(os.getenv("MIN_WITHDRAW", "100"))
 PENDING_HOURS = int(os.getenv("PENDING_HOURS", "24"))
 CURRENCY = os.getenv("CURRENCY", "BDT").upper()
@@ -108,7 +108,7 @@ def init_db():
     if "max_members" not in cols:
         db.execute("ALTER TABLE groups ADD COLUMN max_members INTEGER NOT NULL DEFAULT 0")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('member_rate',?)", (str(DEFAULT_RATE),))
-    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('refs_per_count',?)", (str(max(1, DEFAULT_REFS_PER_COUNT)),))
+    db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('refs_per_count',?)", (str(DEFAULT_REFS_PER_COUNT),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('channel_bonus','0.00')")
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('min_withdraw',?)", (str(MIN_WITHDRAW),))
     db.execute("INSERT OR IGNORE INTO settings(key,value) VALUES('official_channel',?)", (DEFAULT_OFFICIAL_CHANNEL,))
@@ -154,7 +154,7 @@ def get_refs_per_count() -> int:
         v = int(setting("refs_per_count", str(DEFAULT_REFS_PER_COUNT)))
         return max(1, v)
     except ValueError:
-        return 1
+        return DEFAULT_REFS_PER_COUNT
 
 
 def get_official_channel() -> str:
@@ -182,6 +182,18 @@ def is_admin(user_id: int) -> bool:
 def user_balance(user_id: int) -> Decimal:
     row = db.execute("SELECT balance FROM users WHERE user_id=?", (user_id,)).fetchone()
     return money(row["balance"]) if row else Decimal("0.00")
+
+
+def user_pending_withdraw(user_id: int) -> Decimal:
+    rows = db.execute(
+        "SELECT amount FROM withdrawals WHERE user_id=? AND status='pending'", (user_id,)
+    ).fetchall()
+    return sum((money(r["amount"]) for r in rows), Decimal("0.00"))
+
+
+def user_total_withdrawn(user_id: int) -> Decimal:
+    row = db.execute("SELECT total_withdrawn FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return money(row["total_withdrawn"]) if row else Decimal("0.00")
 
 
 def adjust_balance(user_id: int, amount: Decimal, kind: str, note: str):
@@ -231,6 +243,13 @@ def pick_next_chat(eligible: list):
     return chosen
 
 
+def owner_total_refs(owner_id: int) -> int:
+    row = db.execute(
+        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status!='invalid'", (owner_id,)
+    ).fetchone()
+    return int(row["n"]) if row else 0
+
+
 def owner_credited_refs(owner_id: int) -> int:
     row = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='credited'", (owner_id,)
@@ -240,7 +259,7 @@ def owner_credited_refs(owner_id: int) -> int:
 
 def owner_counted_units(owner_id: int) -> int:
     unit = get_refs_per_count()
-    return owner_credited_refs(owner_id) // unit
+    return owner_total_refs(owner_id) // unit
 
 
 async def is_official_member(user_id: int) -> bool:
@@ -288,6 +307,7 @@ def user_keyboard():
         keyboard=[
             [KeyboardButton(text="➕ Create Link"), KeyboardButton(text="🔗 My Link List")],
             [KeyboardButton(text="🗑️ Delete Link"), KeyboardButton(text="💸 Withdraw")],
+            [KeyboardButton(text="⏳ Withdraw Pending"), KeyboardButton(text="📜 Withdraw History")],
             [KeyboardButton(text="👤 My Account"), KeyboardButton(text="🔄 Refresh")],
             [KeyboardButton(text="📢 Official Channel")]
         ],
@@ -351,22 +371,80 @@ async def send_dashboard(message: Message):
     uid = message.from_user.id
     rate = money(setting("member_rate", str(DEFAULT_RATE)))
     unit = get_refs_per_count()
-    counted = owner_counted_units(uid)
+    total_refs = owner_total_refs(uid)
+    counted = total_refs // unit
     pending = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
     ).fetchone()["n"]
-    payable = money(pending // unit) * rate
+    payable = money(counted) * rate
+    pending_wd = user_pending_withdraw(uid)
+    withdrawn_total = user_total_withdrawn(uid)
     text = (
         "👤 <b>My Dashboard</b>\n\n"
-        f"✅ Counted Members: <b>{counted}</b>\n"
+        f"✅ Counted Members: <b>{counted}</b> (Total Added: {total_refs} | {unit} Refs = 1 Count)\n"
         f"⏳ Pending 24H: <b>{pending}</b>\n"
         f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
-        f"💰 Pending Earning: <b>{fmt(payable)}</b>\n"
+        f"⏳ Withdraw Pending: <b>{fmt(pending_wd)}</b>\n"
+        f"📜 Total Withdrawn: <b>{fmt(withdrawn_total)}</b>\n"
         "━━━━━━━━━━━━━━\n"
         f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
         f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
     )
     await message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
+
+
+async def withdraw_pending_view(message: Message):
+    uid = message.from_user.id
+    rows = db.execute(
+        "SELECT id, amount, pay_id, created_at FROM withdrawals WHERE user_id=? AND status='pending' ORDER BY id DESC",
+        (uid,)
+    ).fetchall()
+    total_pending = sum((money(r["amount"]) for r in rows), Decimal("0.00"))
+    if not rows:
+        await message.answer(
+            f"⏳ <b>WITHDRAW PENDING</b>\n\nবর্তমানে আপনার কোনো Withdraw Pending নেই।\nPending Amount: <b>{fmt(Decimal('0.00'))}</b>",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    lines = [
+        "⏳ <b>WITHDRAW PENDING</b>\n",
+        f"মোট Pending Amount: <b>{fmt(total_pending)}</b>\n"
+    ]
+    for r in rows:
+        lines.append(
+            f"• Request #{r['id']} — <b>{fmt(money(r['amount']))}</b> | Pay ID: <code>{r['pay_id']}</code> | {r['created_at'][:10]}"
+        )
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
+
+
+async def withdraw_history_view(message: Message):
+    uid = message.from_user.id
+    total_paid = user_total_withdrawn(uid)
+    rows = db.execute(
+        "SELECT id, amount, pay_id, status, created_at FROM withdrawals WHERE user_id=? ORDER BY id DESC LIMIT 20",
+        (uid,)
+    ).fetchall()
+    if not rows:
+        await message.answer(
+            f"📜 <b>WITHDRAW HISTORY</b>\n\nমোট উইথড্র হয়েছে: <b>{fmt(total_paid)}</b>\nএখনো কোনো উইথড্র হিস্ট্রি নেই।",
+            parse_mode=ParseMode.HTML
+        )
+        return
+    status_map = {
+        "pending": "⏳ Pending",
+        "paid": "✅ Paid",
+        "rejected": "❌ Rejected"
+    }
+    lines = [
+        "📜 <b>WITHDRAW HISTORY</b>\n",
+        f"মোট উইথড্র হয়েছে (Paid): <b>{fmt(total_paid)}</b>\n"
+    ]
+    for r in rows:
+        st = status_map.get(r["status"], r["status"])
+        lines.append(
+            f"• #{r['id']} — <b>{fmt(money(r['amount']))}</b> | {st} | Pay ID: <code>{r['pay_id']}</code> | {r['created_at'][:10]}"
+        )
+    await message.answer("\n".join(lines), parse_mode=ParseMode.HTML)
 
 
 async def create_link_prompt(message: Message):
@@ -433,25 +511,7 @@ async def link_action_callback(call: CallbackQuery):
         pending_inputs.pop(call.from_user.id, None)
         await call.answer("Back")
         if call.message:
-            rate = money(setting("member_rate", str(DEFAULT_RATE)))
-            uid = call.from_user.id
-            unit = get_refs_per_count()
-            counted = owner_counted_units(uid)
-            pending = db.execute(
-                "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
-            ).fetchone()["n"]
-            payable = money(pending // unit) * rate
-            text = (
-                "👤 <b>My Dashboard</b>\n\n"
-                f"✅ Counted Members: <b>{counted}</b>\n"
-                f"⏳ Pending 24H: <b>{pending}</b>\n"
-                f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
-                f"💰 Pending Earning: <b>{fmt(payable)}</b>\n"
-                "━━━━━━━━━━━━━━\n"
-                f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
-                f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
-            )
-            await call.message.answer(text, reply_markup=user_keyboard(), parse_mode=ParseMode.HTML)
+            await send_dashboard(call.message)
         return
 
     if data.startswith("link:copy:"):
@@ -475,12 +535,14 @@ async def show_links(message: Message):
     if not rows:
         await message.answer("তোমার কোনো Link তৈরি করা হয়নি।")
         return
+    unit = get_refs_per_count()
     lines = ["🔗 <b>MY LINK LIST (JOIN REQUEST)</b>\n"]
     for r in rows:
-        joined = db.execute("SELECT COUNT(*) n FROM referrals WHERE link_id=?", (r["id"],)).fetchone()["n"]
+        joined = db.execute("SELECT COUNT(*) n FROM referrals WHERE link_id=? AND status!='invalid'", (r["id"],)).fetchone()["n"]
+        counted = joined // unit
         status = "Active" if r["active"] else "Deleted"
         lines.append(
-            f"<b>{r['id']}.</b> {r['name']} | Request/Join: {joined} | {status}\n<code>{r['invite_url']}</code>"
+            f"<b>{r['id']}.</b> {r['name']} | Added: {joined} | Count: {counted} | {status}\n<code>{r['invite_url']}</code>"
         )
     await message.answer("\n\n".join(lines), parse_mode=ParseMode.HTML)
 
@@ -503,17 +565,20 @@ async def delete_link_prompt(message: Message):
 async def account(message: Message):
     uid = message.from_user.id
     u = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
+    total_refs = owner_total_refs(uid)
     counted = owner_counted_units(uid)
     pending = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
     ).fetchone()["n"]
     links = db.execute("SELECT COUNT(*) n FROM links WHERE owner_id=?", (uid,)).fetchone()["n"]
+    pending_wd = user_pending_withdraw(uid)
     text = (
         "👤 <b>MY ACCOUNT</b>\n\n"
         f"User ID: <code>{uid}</code>\nUsername: @{u['username'] or 'N/A'}\n\n"
-        f"✅ Counted Members: {counted}\n⏳ Pending Members: {pending}\n"
+        f"✅ Counted Members: {counted} (Added: {total_refs})\n⏳ Pending Members: {pending}\n"
         f"💰 Total Earned: {fmt(money(u['total_earned']))}\n"
         f"🏦 Available Balance: {fmt(user_balance(uid))}\n"
+        f"⏳ Withdraw Pending: {fmt(pending_wd)}\n"
         f"💸 Total Withdrawn: {fmt(money(u['total_withdrawn']))}\n"
         f"🔗 Total Created Links: {links}\n"
         f"📅 Joined: {u['created_at'][:10]}"
@@ -561,7 +626,8 @@ async def handle_text_input(message: Message) -> bool:
     if step == "create_link_name":
         menu_buttons = {
             "➕ Create Link", "🔗 My Link List", "🗑️ Delete Link",
-            "💸 Withdraw", "👤 My Account", "🔄 Refresh", "📢 Official Channel"
+            "💸 Withdraw", "⏳ Withdraw Pending", "📜 Withdraw History",
+            "👤 My Account", "🔄 Refresh", "📢 Official Channel"
         }
         if text in menu_buttons:
             pending_inputs.pop(uid, None)
@@ -657,7 +723,7 @@ async def handle_text_input(message: Message) -> bool:
                 await message.answer("সংখ্যাটি অন্তত 1 হতে হবে।")
             else:
                 set_setting("refs_per_count", str(val))
-                await message.answer(f"✅ এখন প্রতি <b>{val}</b> জন ভেরিফায়েড রেফারেলে <b>1</b> Count হবে।", parse_mode=ParseMode.HTML)
+                await message.answer(f"✅ এখন প্রতি <b>{val}</b> জন রেফারেলে <b>1</b> Count হবে।", parse_mode=ParseMode.HTML)
         except ValueError:
             await message.answer("সঠিক পূর্ণসংখ্যা লিখুন (যেমন: 3)।")
         pending_inputs.pop(uid, None)
@@ -770,12 +836,25 @@ async def process_join(event: ChatMemberUpdated):
         return
     ensure_user(event.new_chat_member.user)
     try:
-        db.execute(
+        cur = db.execute(
             """INSERT OR IGNORE INTO referrals(owner_id,member_id,link_id,chat_id,joined_at,status)
                VALUES(?,?,?,?,?,'pending')""",
             (owner_id, member_id, link["id"], event.chat.id, now_iso())
         )
         db.commit()
+        if cur.rowcount:
+            unit = get_refs_per_count()
+            total_refs = owner_total_refs(owner_id)
+            counted = total_refs // unit
+            if total_refs % unit == 0:
+                try:
+                    await bot.send_message(
+                        owner_id,
+                        f"✅ {unit} জন অ্যাড/জয়েন হয়েছে — আপনার <b>1</b> Count (মোট Count: <b>{counted}</b>) যুক্ত হয়েছে!",
+                        parse_mode=ParseMode.HTML
+                    )
+                except Exception:
+                    pass
     except Exception:
         log.exception("Referral tracking failed")
 
@@ -1145,6 +1224,10 @@ async def text_router(message: Message):
         await delete_link_prompt(message)
     elif text == "💸 Withdraw":
         await withdraw_start(message)
+    elif text == "⏳ Withdraw Pending":
+        await withdraw_pending_view(message)
+    elif text == "📜 Withdraw History":
+        await withdraw_history_view(message)
     elif text == "👤 My Account":
         await account(message)
     elif text == "🔄 Refresh":
