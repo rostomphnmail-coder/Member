@@ -184,6 +184,11 @@ def user_balance(user_id: int) -> Decimal:
     return money(row["balance"]) if row else Decimal("0.00")
 
 
+def user_total_earned(user_id: int) -> Decimal:
+    row = db.execute("SELECT total_earned FROM users WHERE user_id=?", (user_id,)).fetchone()
+    return money(row["total_earned"]) if row else Decimal("0.00")
+
+
 def user_pending_withdraw(user_id: int) -> Decimal:
     rows = db.execute(
         "SELECT amount FROM withdrawals WHERE user_id=? AND status='pending'", (user_id,)
@@ -218,7 +223,7 @@ def adjust_balance(user_id: int, amount: Decimal, kind: str, note: str):
 
 
 def chat_member_count(chat_id: int) -> int:
-    row = db.execute("SELECT COUNT(*) n FROM referrals WHERE chat_id=?", (chat_id,)).fetchone()
+    row = db.execute("SELECT COUNT(*) n FROM referrals WHERE chat_id=? AND status!='invalid'", (chat_id,)).fetchone()
     return int(row["n"]) if row else 0
 
 
@@ -243,7 +248,8 @@ def pick_next_chat(eligible: list):
     return chosen
 
 
-def owner_total_refs(owner_id: int) -> int:
+def owner_valid_refs(owner_id: int) -> int:
+    """Valid referrals (pending + credited), excluding 24H leaves/invalid."""
     row = db.execute(
         "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status!='invalid'", (owner_id,)
     ).fetchone()
@@ -258,8 +264,17 @@ def owner_credited_refs(owner_id: int) -> int:
 
 
 def owner_counted_units(owner_id: int) -> int:
+    """Completed 24H-credited count units (every N refs = 1 count)."""
     unit = get_refs_per_count()
-    return owner_total_refs(owner_id) // unit
+    return owner_credited_refs(owner_id) // unit
+
+
+def owner_pending_24h_units(owner_id: int) -> int:
+    """Count units currently in 24H pending (only completed groups of N refs)."""
+    unit = get_refs_per_count()
+    total_valid_units = owner_valid_refs(owner_id) // unit
+    credited_units = owner_credited_refs(owner_id) // unit
+    return max(0, total_valid_units - credited_units)
 
 
 async def is_official_member(user_id: int) -> bool:
@@ -371,19 +386,15 @@ async def send_dashboard(message: Message):
     uid = message.from_user.id
     rate = money(setting("member_rate", str(DEFAULT_RATE)))
     counted = owner_counted_units(uid)
-    pending = db.execute(
-        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
-    ).fetchone()["n"]
-    payable = money(counted) * rate
-    pending_wd = user_pending_withdraw(uid)
-    withdrawn_total = user_total_withdrawn(uid)
+    pending_units = owner_pending_24h_units(uid)
+    estimated_payable = money(pending_units) * rate
+    pending_earning = user_total_earned(uid)
     text = (
         "👤 <b>My Dashboard</b>\n\n"
         f"✅ Counted Members: <b>{counted}</b>\n"
-        f"⏳ Pending 24H: <b>{pending}</b>\n"
-        f"🛡️ Estimated Payable: <b>{fmt(payable)}</b>\n"
-        f"⏳ Withdraw Pending: <b>{fmt(pending_wd)}</b>\n"
-        f"📜 Total Withdrawn: <b>{fmt(withdrawn_total)}</b>\n"
+        f"⏳ Pending 24H: <b>{pending_units}</b>\n"
+        f"🛡️ Estimated Payable: <b>{fmt(estimated_payable)}</b>\n"
+        f"💰 Pending Earning: <b>{fmt(pending_earning)}</b>\n"
         "━━━━━━━━━━━━━━\n"
         f"💵 Member Rate: <b>{fmt(rate)}</b>\n"
         f"💳 Available Balance: <b>{fmt(user_balance(uid))}</b>"
@@ -536,8 +547,10 @@ async def show_links(message: Message):
     unit = get_refs_per_count()
     lines = ["🔗 <b>MY LINK LIST (JOIN REQUEST)</b>\n"]
     for r in rows:
-        joined = db.execute("SELECT COUNT(*) n FROM referrals WHERE link_id=? AND status!='invalid'", (r["id"],)).fetchone()["n"]
-        counted = joined // unit
+        credited_link = db.execute(
+            "SELECT COUNT(*) n FROM referrals WHERE link_id=? AND status='credited'", (r["id"],)
+        ).fetchone()["n"]
+        counted = credited_link // unit
         status = "Active" if r["active"] else "Deleted"
         lines.append(
             f"<b>{r['id']}.</b> {r['name']} | Count: {counted} | {status}\n<code>{r['invite_url']}</code>"
@@ -564,15 +577,13 @@ async def account(message: Message):
     uid = message.from_user.id
     u = db.execute("SELECT * FROM users WHERE user_id=?", (uid,)).fetchone()
     counted = owner_counted_units(uid)
-    pending = db.execute(
-        "SELECT COUNT(*) n FROM referrals WHERE owner_id=? AND status='pending'", (uid,)
-    ).fetchone()["n"]
+    pending_units = owner_pending_24h_units(uid)
     links = db.execute("SELECT COUNT(*) n FROM links WHERE owner_id=?", (uid,)).fetchone()["n"]
     pending_wd = user_pending_withdraw(uid)
     text = (
         "👤 <b>MY ACCOUNT</b>\n\n"
         f"User ID: <code>{uid}</code>\nUsername: @{u['username'] or 'N/A'}\n\n"
-        f"✅ Counted Members: {counted}\n⏳ Pending Members: {pending}\n"
+        f"✅ Counted Members: {counted}\n⏳ Pending 24H: {pending_units}\n"
         f"💰 Total Earned: {fmt(money(u['total_earned']))}\n"
         f"🏦 Available Balance: {fmt(user_balance(uid))}\n"
         f"⏳ Withdraw Pending: {fmt(pending_wd)}\n"
@@ -811,14 +822,38 @@ async def handle_text_input(message: Message) -> bool:
     return False
 
 
-async def process_join(event: ChatMemberUpdated):
-    if event.new_chat_member.status not in (
+async def process_member_update(event: ChatMemberUpdated):
+    member_id = event.new_chat_member.user.id
+    new_status = event.new_chat_member.status
+    old_status = event.old_chat_member.status
+
+    active_statuses = (
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.CREATOR,
+        ChatMemberStatus.RESTRICTED,
+    )
+
+    # Member left or was kicked/banned during 24H pending -> mark invalid so it doesn't count
+    if old_status in active_statuses and new_status not in active_statuses:
+        cur = db.execute(
+            "UPDATE referrals SET status='invalid' WHERE member_id=? AND chat_id=? AND status='pending'",
+            (member_id, event.chat.id)
+        )
+        if cur.rowcount:
+            db.commit()
+        return
+
+    # Member joined
+    if new_status not in (
         ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.RESTRICTED
     ):
         return
-    old = event.old_chat_member.status
-    if old in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.RESTRICTED):
+    if old_status in (
+        ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.RESTRICTED
+    ):
         return
+
     invite = event.invite_link
     if not invite:
         return
@@ -827,7 +862,7 @@ async def process_join(event: ChatMemberUpdated):
     ).fetchone()
     if not link:
         return
-    member_id = event.new_chat_member.user.id
+
     owner_id = link["owner_id"]
     if member_id == owner_id:
         return
@@ -868,40 +903,41 @@ async def verification_worker():
                     )
                     if cur.rowcount:
                         db.commit()
-                        owner_id = r["owner_id"]
-                        unit = get_refs_per_count()
-                        rate = money(setting("member_rate", str(DEFAULT_RATE)))
-                        credited_total = owner_credited_refs(owner_id)
-                        if credited_total % unit == 0 and rate > 0:
-                            adjust_balance(
-                                owner_id,
-                                rate,
-                                "referral",
-                                f"{unit} verified referrals count completed (member {r['member_id']})"
-                            )
-                            db.execute(
-                                "UPDATE referrals SET credit=? WHERE id=?",
-                                (str(rate), r["id"])
-                            )
-                            db.commit()
-                            try:
-                                await bot.send_message(
-                                    owner_id,
-                                    f"✅ Referral verified! +{fmt(rate)}"
-                                )
-                            except Exception:
-                                pass
-                        else:
-                            try:
-                                await bot.send_message(
-                                    owner_id,
-                                    "✅ Referral verified!"
-                                )
-                            except Exception:
-                                pass
                 else:
                     db.execute("UPDATE referrals SET status='invalid' WHERE id=? AND status='pending'", (r["id"],))
                     db.commit()
+
+            # After 24H updates, credit balance for any newly completed groups of `unit` credited refs
+            owners = db.execute("SELECT DISTINCT owner_id FROM referrals WHERE status='credited'").fetchall()
+            unit = get_refs_per_count()
+            rate = money(setting("member_rate", str(DEFAULT_RATE)))
+            if rate > 0:
+                for o in owners:
+                    owner_id = o["owner_id"]
+                    credited_refs = owner_credited_refs(owner_id)
+                    credited_units = credited_refs // unit
+                    already_paid_units = int(
+                        db.execute(
+                            "SELECT COUNT(*) n FROM transactions WHERE user_id=? AND kind='referral'",
+                            (owner_id,)
+                        ).fetchone()["n"]
+                    )
+                    new_units = credited_units - already_paid_units
+                    if new_units > 0:
+                        payout = money(new_units) * rate
+                        adjust_balance(
+                            owner_id,
+                            payout,
+                            "referral",
+                            f"{new_units} count unit(s) credited after {PENDING_HOURS}H"
+                        )
+                        try:
+                            await bot.send_message(
+                                owner_id,
+                                f"✅ 24H Verification complete! +{fmt(payout)} added to Available Balance."
+                            )
+                        except Exception:
+                            pass
         except Exception:
             log.exception("Verification worker error")
         await asyncio.sleep(CHECK_INTERVAL)
@@ -1057,13 +1093,15 @@ async def admin_callback(call: CallbackQuery):
     elif data == "adm:stats":
         users = db.execute("SELECT COUNT(*) n FROM users").fetchone()["n"]
         links = db.execute("SELECT COUNT(*) n FROM links WHERE active=1").fetchone()["n"]
-        total_refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status!='invalid'").fetchone()["n"]
+        valid_refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status!='invalid'").fetchone()["n"]
+        credited_refs = db.execute("SELECT COUNT(*) n FROM referrals WHERE status='credited'").fetchone()["n"]
         unit = get_refs_per_count()
-        counted_units = total_refs // unit
+        counted_units = credited_refs // unit
+        pending_units = max(0, (valid_refs // unit) - counted_units)
         wds = db.execute("SELECT COUNT(*) n FROM withdrawals WHERE status='pending'").fetchone()["n"]
         min_w = money(setting("min_withdraw", str(MIN_WITHDRAW)))
         await call.message.answer(
-            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nTotal Referrals: {total_refs}\nCounted Units ({unit}=1): {counted_units}\nPending Withdrawals: {wds}\nMin Withdraw: {fmt(min_w)}"
+            f"📊 Stats\nUsers: {users}\nActive Links: {links}\nValid Referrals: {valid_refs}\nCounted Units: {counted_units}\nPending 24H Units: {pending_units}\nPending Withdrawals: {wds}\nMin Withdraw: {fmt(min_w)}"
         )
     elif data == "adm:broadcast":
         await call.message.answer(
@@ -1239,7 +1277,7 @@ async def main():
     dp.callback_query.register(group_remove, F.data.startswith("grp:remove:"))
     dp.callback_query.register(delete_link_callback, F.data.startswith("del:"))
     dp.callback_query.register(withdrawal_action, F.data.startswith("wd:"))
-    dp.chat_member.register(process_join)
+    dp.chat_member.register(process_member_update)
     asyncio.create_task(verification_worker())
     log.info("Bot is running")
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
