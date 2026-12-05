@@ -19,7 +19,7 @@ from aiogram.types import (
 )
 from aiogram.client.default import DefaultBotProperties
 
-BOT_TOKEN = "9234602710:AAFxqNzk-bzu_KUgU9DMbHlCu1N2V6yeepg"
+BOT_TOKEN = "9176124212:AAFR4Hiv42akSw4YSF1ilab8CdtXRDRRfy4"
 ADMIN_IDS = {1594704074, 5635425261, 8467555566}
 
 DB_PATH = os.getenv("DB_PATH", "bot.db")
